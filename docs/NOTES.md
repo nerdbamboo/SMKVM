@@ -175,10 +175,125 @@ say what each one was. What remains:
   carries no desk -- `monitor = []` even for its own screens -- so the desk
   view is complete only on the server. Either the server sends the desk to
   its clients or the GUI reads the server's report over the link.
+- **Under Wayland the clipboard and dragging still go through Xwayland.**
+  Input goes through the portal, but `smkvm-clipboard` has no Wayland
+  backend: it sees the clipboard only as Xwayland mirrors it, and the drag
+  catcher is an X11 window. The portal's own `Clipboard` interface is the way
+  forward. Untested on the real machines.
+- **A Windows client on the service build announces copies nobody made.**
+  That build (`smkvm service install --system`, on `origin/main` from late
+  September) fails every paste that has to fetch. Its log has the service
+  hearing the worker's request in the same millisecond the worker gives
+  up, 2.5 s after the paste began -- `a paste waited on the service ...
+  waited_ms=2508`, then `asking the far machine` and `paste N came back with
+  nobody waiting for it` -- so the far machine answers at once and nobody
+  is listening. Each failure promises the formats again, the reader takes
+  that re-promise for a copy made on the desktop, and the machine announces
+  it. On the desk it was found on, that was 899 announcements in ten days,
+  49 of them with the cursor on that machine, and each replaced the other
+  machines' clipboards with something nobody could fetch: a paste stalled
+  and came back empty. Clipboard sharing is off on that machine
+  (`[clipboard] enabled = false`) until both halves are fixed.
+- **The Windows clipboard in this tree takes its own offer for a copy.**
+  `ours` is set on taking the clipboard and cleared by the first notice,
+  but one take produces several, and each later one throws away the offer
+  and its cache. `origin/main` asks `GetClipboardOwner` instead (20aeb60);
+  a server built from this tree still has it.
+- **A Windows client on the service build still sits on a dead link.**
+  `origin/main`'s `client.rs` has the silence check described under the
+  traps below, so after the server restarts without closing its links that
+  client waits on its old one until its service is restarted.
+- **A client's silence is counted against its own heartbeat, not the
+  server's.** It gives up after three of *its* `network.heartbeat_ms`, while
+  the server pings at *its* own; nothing in the handshake carries the
+  number. Set it the same on every machine (all are 3000 now), or a client
+  set lower than its server drops and reconnects whenever things are quiet.
+- **Every reconnect while the server is away makes a new portal session.** A
+  Wayland client builds its injector before it connects, so while the server
+  is off it starts and ends a remote-desktop session at each retry -- up to
+  every ten seconds -- and GNOME's indicator for it comes and goes. Keeping
+  the injector across sessions, and rebuilding it only once it is lost,
+  would stop that.
+- **GNOME's own "stop" for remote control does not stick.** It ends the
+  session the same way the portal crashing did, and the client makes a new
+  one from the saved permission within a second. To stop smkvm driving the
+  machine, stop smkvm.
+- **`smkvm service stop` on Linux is not the polite request it says it is.**
+  It sends SIGTERM, but the daemon stops in order only on SIGINT, so it dies
+  where it stands and leaves its report to go stale. `kill -INT` with the
+  pid from `status.toml` stops it properly.
 - **Log lines print `DeviceId` as thirty-two decimal bytes.** Hex, or the
   machine's name, would make the clipboard lines readable.
 
 ## Traps that have already cost time
+
+**A Linux login can come back as Wayland.** On Ubuntu with the NVIDIA driver,
+GDM chooses between Xorg and Wayland at every boot, and a driver or kernel
+update was enough to flip it. Under Wayland `$DISPLAY` is Xwayland: XTEST is
+accepted and the cursor "arrives" in the log, but the pointer on the screen
+never moves. So a Wayland session is driven through the remote-desktop portal
+and libei instead (`smkvm-input::platform::wayland`), chosen when
+`WAYLAND_DISPLAY` or `XDG_SESSION_TYPE` says so; the X11 backend refuses an
+Xwayland display outright, since reaching it means the environment lied. The
+portal asks once and the answer is kept in `portal-token` beside the log;
+deleting that file makes it ask again. Two consequences of a flip remain.
+Monitor names differ between the two -- Mutter uses the kernel's connector
+names (`DP-1`, `DP-2`), the NVIDIA X driver its own (`DP-0`, `DP-2`) -- so the
+server's arrangement has to be redone for the screens it no longer recognises.
+And GNOME keys its own monitor settings (`~/.config/monitors.xml`) by the same
+names, so refresh rates and positions set in one session are not found in the
+other.
+
+**A machine nobody is using can still change the clipboard.** Every platform
+has had a way to report the clipboard this program put there as somebody
+copying -- the X11 SelectionClear echo, the Windows flag above, the service
+build above -- and the exchange carried each to every machine. A client now
+leaves alone an offer that arrives once the cursor has been on it for more
+than two seconds (`Input::CursorHere` in `smkvm-core::exchange`): the keyboard
+the person would have copied with is typing there. The log says `a copy
+announced by another machine was left alone`. Two things keep that from
+splitting the desk: a drag notice claims its offer however late the offer
+came (`Input::Carried`), and an offer left alone once is left alone when it
+comes again -- which it does when the link comes back, crossing this
+machine's own copy on its way to the hub. What it costs: a copy made on
+another machine by anything but the shared keyboard -- its own mouse or
+keyboard, a program, a phone's clipboard landing there -- does not reach a
+client the person is at; and an offer the client already held from
+elsewhere can be pasted afterwards only in the formats it had already
+fetched, since the hub has moved on. The server is not told where the
+cursor is, so as the hub it still takes and passes on every offer: its own
+clipboard and the other clients' are not protected. Telling it would protect
+every machine, at the same price.
+
+**`reis` reports an emptied socket as success.** `ei::Context::read` reads
+until the socket would block and returns `Ok`, never `WouldBlock`. Clearing
+readiness only on `WouldBlock` -- the usual shape -- meant it was never
+cleared, and the Wayland input thread spun on a whole core for as long as the
+session lasted. It is cleared after every successful read now; a hang-up is
+still seen, because tokio never clears the closed bit.
+
+**A timeout started afresh on every pass of a `select!` never runs out.** The
+client's "nothing heard for 9 s" was `timeout(silence, incoming.recv())`
+beside a 500 ms look for blockage, so it was restarted twice a second. An idle
+client sends nothing, so when the server rebooted without closing its links
+both clients sat on dead ones for hours and the server listened to nobody. The
+silence now counts from the last thing heard (`next_step` in `client.rs`, with
+tests on a paused clock). Any wait that has to outlast the loop around it
+needs its deadline kept outside the loop.
+
+**ashpd shares one D-Bus connection, and it belongs to the runtime that made
+it.** `RemoteDesktop::new()` goes through a connection cached for the whole
+process; ours was made on the injector thread's own runtime, which ends when
+the injector is dropped. The connection could still send but never heard a
+reply, so the injector a reconnect made waited on the portal for ever. Each
+injector makes its own connection now (`RemoteDesktop::with_connection`).
+
+**The portal can go away under a running session.** `xdg-desktop-portal-gnome`
+crashed once (SIGSEGV), and GNOME ended every remote-desktop session it held;
+the client went on handing commands to a connection that was gone. The
+injector says so (`Inject::lost`), and the client ends the session so the next
+one makes a new injector. `systemctl --user restart xdg-desktop-portal-gnome`
+reproduces it.
 
 **Check that a string replacement applied.** Editing by search-and-replace and
 not verifying cost several rounds twice. The worst instance: a log line in

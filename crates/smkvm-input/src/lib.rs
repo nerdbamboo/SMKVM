@@ -77,6 +77,13 @@ pub trait Inject {
     fn show_cursor(&mut self) -> Result<()> {
         Ok(())
     }
+
+    /// Why nothing can be injected any more, once that is so: the connection
+    /// injection goes through has ended and will not come back by itself.
+    /// One refused injection is not this. The default never loses anything.
+    fn lost(&self) -> Option<String> {
+        None
+    }
 }
 
 /// Where the pointer was before it was moved out of the way.
@@ -147,6 +154,9 @@ impl<T: Inject + ?Sized> Inject for Box<T> {
     }
     fn show_cursor(&mut self) -> Result<()> {
         (**self).show_cursor()
+    }
+    fn lost(&self) -> Option<String> {
+        (**self).lost()
     }
 }
 

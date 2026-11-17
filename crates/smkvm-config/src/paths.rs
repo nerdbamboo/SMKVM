@@ -63,6 +63,12 @@ pub fn status_file() -> PathBuf {
     state_dir().join("status.toml")
 }
 
+/// Where a Wayland desktop's permission to drive the keyboard and pointer is
+/// kept, so that it asks once rather than at every start.
+pub fn portal_token_file() -> PathBuf {
+    state_dir().join("portal-token")
+}
+
 /// This machine's name, when the configuration does not give one.
 pub fn default_name() -> String {
     std::env::var("SMKVM_NAME")

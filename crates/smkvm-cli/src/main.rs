@@ -214,7 +214,13 @@ fn start_logging(verbose: bool, explicit: Option<PathBuf>, unattended: bool) -> 
     use std::io::IsTerminal as _;
 
     let filter = tracing_subscriber::EnvFilter::try_from_env("SMKVM_LOG").unwrap_or_else(|_| {
-        tracing_subscriber::EnvFilter::new(if verbose { "debug" } else { "info" })
+        // zbus, under the Wayland portal, warns about its own property cache
+        // on every request; none of it is ours to act on.
+        tracing_subscriber::EnvFilter::new(if verbose {
+            "debug,zbus=warn"
+        } else {
+            "info,zbus=error"
+        })
     });
     let builder = tracing_subscriber::fmt()
         .with_env_filter(filter)

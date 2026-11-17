@@ -30,6 +30,10 @@ windows = { version = "0.58", features = [
 
 [target.'cfg(all(unix, not(target_os = "macos")))'.dependencies]
 x11rb = { version = "0.13", features = ["randr", "xfixes", "xtest"] }
+ashpd = { version = "0.13", default-features = false, features = ["tokio", "remote_desktop", "screencast"] }
+reis = "0.7"
+rustix = { version = "1", features = ["time"] }
+tokio = { version = "1", features = ["net", "rt", "sync", "time", "macros"] }
 
 [dev-dependencies]
 proptest = "1"

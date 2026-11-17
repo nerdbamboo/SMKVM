@@ -49,6 +49,16 @@ pub enum Input {
         format: ClipFormat,
         result: Result<Vec<u8>, ClipError>,
     },
+    /// The cursor came to this machine (`true`) or left it (`false`).
+    ///
+    /// While it is here the person is here, and a copy announced by another
+    /// machine is not one they made. Only a client says this; a hub that is
+    /// never told takes and passes on every offer, as it always has.
+    CursorHere(bool),
+    /// The cursor arrived here carrying the offer `seq`, by dragging it. That
+    /// makes it the person's, however late it arrived: an offer left alone is
+    /// taken after all, and one still on its way will be let in.
+    Carried(ClipSeq),
 }
 
 /// What should be done about it.
@@ -76,6 +86,12 @@ pub enum Output {
     Deliver {
         ticket: u64,
         result: Result<Vec<u8>, ClipError>,
+    },
+    /// An offer from elsewhere was left alone, because the person has been at
+    /// this machine since before it could have been made. Nothing to carry
+    /// out; said so that it can be seen.
+    Ignored {
+        seq: ClipSeq,
     },
 }
 
@@ -143,6 +159,16 @@ struct Waiting {
 /// moment later still gets through.
 const ECHO_WINDOW: Duration = Duration::from_millis(750);
 
+/// How long after the cursor arrives an offer from elsewhere is still taken.
+///
+/// A copy is announced when it is noticed, which can be a moment after the
+/// person copied and moved on, so the cursor may get here first. Past this,
+/// the person has been here since before anything elsewhere could have been
+/// copied by them. A copy noticed later still -- an X11 application slow to
+/// say what it holds can take up to five seconds -- and carried across at
+/// once is left alone; a drag is not, since its notice says whose it is.
+const ARRIVAL_GRACE: Duration = Duration::from_secs(2);
+
 pub struct Exchange {
     me: DeviceId,
     peers: BTreeSet<DeviceId>,
@@ -162,6 +188,14 @@ pub struct Exchange {
     reading: BTreeSet<(ClipSeq, ClipFormat)>,
     fetching: HashMap<(ClipSeq, ClipFormat), Fetching>,
     waiting: Vec<Waiting>,
+    /// Since when the cursor has been on this machine, while it is.
+    here_since: Option<Instant>,
+    /// The last offer from elsewhere that was left alone, and who passed it
+    /// on: a drag carried here may yet claim it, and the same offer sent
+    /// again is left alone again.
+    left_alone: Option<(DeviceId, ClipOffer)>,
+    /// An offer the cursor arrived carrying before the offer itself did.
+    carried: Option<ClipSeq>,
 }
 
 impl Exchange {
@@ -179,6 +213,9 @@ impl Exchange {
             reading: BTreeSet::new(),
             fetching: HashMap::new(),
             waiting: Vec::new(),
+            here_since: None,
+            left_alone: None,
+            carried: None,
         }
     }
 
@@ -222,6 +259,13 @@ impl Exchange {
                 format,
                 result,
             } => self.read_done(seq, format, result, &mut out),
+            // Only the arrival starts the clock; being told again that the
+            // cursor is here must not hold the door open for longer.
+            Input::CursorHere(true) => {
+                self.here_since.get_or_insert(now);
+            }
+            Input::CursorHere(false) => self.here_since = None,
+            Input::Carried(seq) => self.carried(seq, now, &mut out),
         }
         out
     }
@@ -393,39 +437,105 @@ impl Exchange {
         if !self.enabled {
             return;
         }
-        let formats: Vec<ClipFormat> = offer
+        let formats = self.shareable(&offer);
+        if formats.is_empty() {
+            return;
+        }
+        let held = self.remote.as_ref().is_some_and(|h| h.seq == offer.seq);
+        if self.carried == Some(offer.seq) {
+            self.carried = None;
+        } else if !held {
+            // Left alone once, left alone again: the same offer sent a second
+            // time is the hub saying what it holds to a machine that has just
+            // come back. Taking it then -- while the hub took this machine's
+            // own copy, sent the other way at the same moment -- left each
+            // holding what the other had forgotten.
+            if self
+                .left_alone
+                .as_ref()
+                .is_some_and(|(_, o)| o.seq == offer.seq)
+            {
+                return;
+            }
+            // While the person is here, a copy elsewhere is not theirs: the
+            // keyboard they would have made it with is typing here. What
+            // arrives anyway is some other machine putting its own clipboard
+            // back -- one that nobody was using once did so a few hundred
+            // times a day, and each time what had just been copied here was
+            // replaced with something nobody could paste.
+            let settled_here = self
+                .here_since
+                .is_some_and(|since| now.saturating_duration_since(since) > ARRIVAL_GRACE);
+            if settled_here {
+                out.push(Output::Ignored { seq: offer.seq });
+                self.left_alone = Some((from, offer));
+                return;
+            }
+        }
+        self.take(from, offer.seq, formats, now, out);
+    }
+
+    /// The formats of an offer that this machine shares.
+    fn shareable(&self, offer: &ClipOffer) -> Vec<ClipFormat> {
+        offer
             .entries
             .iter()
             .map(|e| e.format.clone())
             .filter(|f| self.allowed.contains(f))
-            .collect();
-        if formats.is_empty() {
+            .collect()
+    }
+
+    fn carried(&mut self, seq: ClipSeq, now: Instant, out: &mut Vec<Output>) {
+        if self.remote.as_ref().is_some_and(|h| h.seq == seq) {
             return;
         }
+        match self.left_alone.take() {
+            Some((from, offer)) if offer.seq == seq => {
+                let formats = self.shareable(&offer);
+                if self.enabled && !formats.is_empty() {
+                    self.take(from, seq, formats, now, out);
+                }
+            }
+            other => {
+                self.left_alone = other;
+                self.carried = Some(seq);
+            }
+        }
+    }
+
+    /// Put an offer from elsewhere on this machine's clipboard, and pass it on.
+    fn take(
+        &mut self,
+        from: DeviceId,
+        seq: ClipSeq,
+        formats: Vec<ClipFormat>,
+        now: Instant,
+        out: &mut Vec<Output>,
+    ) {
         // Whatever this machine was offering is superseded by the copy that
         // just happened elsewhere, exactly as a local copy would supersede it.
         if let Some((old, _)) = self.local.take() {
             self.forget(old, out);
         }
         if let Some(held) = self.remote.take() {
-            if held.seq != offer.seq {
+            if held.seq != seq {
                 self.forget(held.seq, out);
             }
         }
         self.remote = Some(Held {
-            seq: offer.seq,
+            seq,
             from,
             formats: formats.clone(),
             placed: now,
         });
         out.push(Output::OfferLocally {
-            seq: offer.seq,
+            seq,
             formats: formats.clone(),
         });
         // The hub passes it on. A client has no other peers, so this does
         // nothing there.
         let forwarded = ClipOffer {
-            seq: offer.seq,
+            seq,
             entries: formats
                 .iter()
                 .map(|f| ClipEntry {

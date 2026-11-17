@@ -39,8 +39,11 @@ past which sharing silently stopped.
   and which one has the cursor. The configuration is picked up when it changes,
   so arranging screens is felt at once.
 
-Windows and Linux (X11) today. The machine that owns the keyboard and mouse
-has to be Windows for now; Linux machines receive.
+Windows and Linux today. The machine that owns the keyboard and mouse
+has to be Windows for now; Linux machines receive. A Linux machine may be in
+an X11 session or a GNOME Wayland one (GNOME 46 or later). Under Wayland the
+desktop asks once whether smkvm may drive the keyboard and pointer, and
+remembers the answer; the clipboard there still goes through Xwayland.
 
 ## Getting started
 

@@ -39,8 +39,11 @@ Barrier와 Synergy를 대신하려고 만들었다. 둘 다 유지보수가 끊�
   있는지 보여 준다. 설정은 바뀌면 곧바로 다시 읽으므로, 화면을 옮긴 것이
   바로 느껴진다.
 
-오늘은 Windows와 Linux(X11). 키보드와 마우스를 쥐는 기계는 당분간
-Windows여야 하고, Linux 기계는 받는 쪽이다.
+오늘은 Windows와 Linux. 키보드와 마우스를 쥐는 기계는 당분간
+Windows여야 하고, Linux 기계는 받는 쪽이다. Linux 기계는 X11 세션이어도
+되고 GNOME Wayland 세션(GNOME 46 이상)이어도 된다. Wayland에서는 smkvm이
+키보드와 포인터를 다뤄도 되는지 데스크톱이 한 번 묻고 그 답을 기억한다.
+그곳에서도 클립보드는 여전히 Xwayland를 거친다.
 
 ## 시작하기
 
