@@ -232,22 +232,23 @@ say what each one was. What remains:
   pid from `status.toml` stops it properly.
 - **Log lines print `DeviceId` as thirty-two decimal bytes.** Hex, or the
   machine's name, would make the clipboard lines readable.
-- **A screen that turns up while connected is placed by a rule that is poor
-  at it.** `Layout::auto_place` repeats the new screen's offset from the
-  first already-placed screen of its machine, in the order the machine lists
-  them. When that spot overlaps anything placed -- the place kept for a
-  screen that is not there now included -- the screen goes to the right of
-  everything, at a height taken from its own machine's arrangement rather
-  than from the screen it sits beside. So a screen added to the left of one
-  whose left is taken lands at the far right of the desk, beside nothing:
-  reachable, if at all, only by jumping a gap from some other screen that
-  happens to line up with it. Also: a screen that only moves on its own
-  machine keeps its old place (a change of size re-places it), and which
-  screen anchors which follows the listing order. Place such screens by
-  hand in the GUI on the server: the place is kept by monitor id and
-  outlives the screen going and coming back -- but while it is gone its
-  place is a wall, and a screen that is sometimes turned upright has one
-  place for both shapes.
+- **Screens nobody placed follow a fixed one only on a machine that has
+  one.** A screen placed by hand or by the configuration is fixed; the rest
+  are placed by `Layout::auto_place`. On a machine with a fixed screen here,
+  the rest go beside it -- the primary first -- at the scale it is shown at,
+  and are placed again on every report and every change of configuration
+  (`Layout::refollow`), so a virtual screen that moves, stands upright or
+  comes and goes is put where it now belongs, and its machine's screens
+  that are not here do not keep it out of their place. Three things to know.
+  A machine with nothing fixed keeps the old rule -- beside the first placed
+  sibling, at full size, kept for good -- because remaking its placements
+  when every origin shifts at once would send it to the far edge of the
+  desk. A spot that overlaps another machine's screen still sends the screen
+  to the right of everything, now with a warning naming it (`a screen's
+  place beside its siblings is taken`): a grid wider than the space beside
+  the fixed screen ends there. And dragging any screen of a machine in the
+  GUI writes every screen of it into the configuration, which fixes them all
+  and stops them following; take their entries out again to undo that.
 - **The server reads its own displays once, at startup.** Clients now
   report a change; a change to the server's own screens still needs a
   restart.

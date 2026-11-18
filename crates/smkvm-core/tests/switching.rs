@@ -436,6 +436,64 @@ fn a_screen_a_machine_adds_while_connected_can_be_reached() {
 }
 
 #[test]
+fn screens_placed_beside_a_configured_one_follow_it_when_the_configuration_moves_it() {
+    // The laptop's primary screen is placed by the configuration at two
+    // thirds of its size; a screen the laptop adds beside it is placed at
+    // that scale against it, and moves with it when the arrangement does --
+    // which is what dragging the primary in the window does.
+    use smkvm_core::Placement;
+
+    let (local, laptop) = (dev(1), dev(2));
+    let mut layout = Layout::new(EdgeOverflow::Clamp);
+    layout.report_monitors(
+        local,
+        "server",
+        vec![Monitor::new("m0", Rect::new(0, 0, 1920, 1080))],
+    );
+    let mut server = Server::new(local, "server", layout, Settings::default());
+    let arrangement = |x| {
+        vec![
+            Placement {
+                machine: "server".into(),
+                monitor: "m0".into(),
+                global: Rect::new(0, 0, 1920, 1080),
+            },
+            Placement {
+                machine: "laptop".into(),
+                monitor: Placement::PRIMARY.into(),
+                global: Rect::new(x, 0, 1280, 720),
+            },
+        ]
+    };
+    server.set_placements(arrangement(1920));
+    server.handle(
+        Event::ClientUp {
+            device: laptop,
+            name: "laptop".into(),
+        },
+        now(),
+    );
+    server.handle(
+        Event::ClientMonitors {
+            device: laptop,
+            monitors: vec![
+                Monitor {
+                    primary: true,
+                    ..Monitor::new("glasses", Rect::new(0, 0, 1920, 1080))
+                },
+                Monitor::new("virtual", Rect::new(1920, 0, 1920, 1080)),
+            ],
+        },
+        now(),
+    );
+    let virtual_at = |server: &Server| server.layout().placement(laptop, &"virtual".into());
+    assert_eq!(virtual_at(&server), Some(Rect::new(3200, 0, 1280, 720)));
+
+    server.reconfigure(arrangement(2400), Settings::default());
+    assert_eq!(virtual_at(&server), Some(Rect::new(3680, 0, 1280, 720)));
+}
+
+#[test]
 fn a_machine_arriving_is_told_to_let_go_of_everything() {
     // It may have been holding keys when its last session ended.
     let (mut server, _, _) = two_machines(Settings::default());

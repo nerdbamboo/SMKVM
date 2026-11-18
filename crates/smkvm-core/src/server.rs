@@ -250,11 +250,32 @@ impl Server {
     pub fn set_placements(&mut self, placements: Vec<Placement>) {
         self.placements = placements;
         let known: Vec<DeviceId> = self.layout.devices().iter().map(|d| d.id).collect();
-        for device in known {
+        for &device in &known {
             self.apply_placements(device);
         }
-        self.layout.auto_place();
+        // Screens placed beside a fixed one follow it wherever the
+        // configuration now puts it.
+        for device in known {
+            self.layout.refollow(device);
+        }
+        self.place_the_rest();
         self.refresh_reserved();
+    }
+
+    /// Place every screen nothing has placed, and say where one could not
+    /// go: a screen that lands at the far edge of the desk instead of beside
+    /// its siblings is otherwise found only by losing the cursor to it.
+    fn place_the_rest(&mut self) {
+        for d in self.layout.auto_place() {
+            tracing::warn!(
+                machine = %self.name_of(d.device),
+                monitor = %d.monitor,
+                wanted = ?(d.wanted.x, d.wanted.y, d.wanted.w, d.wanted.h),
+                overlapped = ?(d.overlapped.x, d.overlapped.y, d.overlapped.w, d.overlapped.h),
+                placed = ?(d.placed.x, d.placed.y, d.placed.w, d.placed.h),
+                "a screen's place beside its siblings is taken by another, so it went to the right of everything"
+            );
+        }
     }
 
     /// Mark the space belonging to screens that are configured but not here.
@@ -800,7 +821,10 @@ impl Server {
             .unwrap_or_else(|| device.short());
         self.layout.report_monitors(device, name, monitors);
         self.apply_placements(device);
-        self.layout.auto_place();
+        // After the configuration's own placements, so that a fixed screen
+        // that has just come back is one the others make way for.
+        self.layout.refollow(device);
+        self.place_the_rest();
         self.refresh_reserved();
         for cell in self.layout.cells() {
             tracing::info!(

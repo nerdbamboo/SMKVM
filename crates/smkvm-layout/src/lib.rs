@@ -38,8 +38,8 @@ mod resolve;
 
 pub use geom::{map_point, segment_exit, Dir, Exit, Point, Rect};
 pub use model::{
-    Cell, Device, DeviceId, EdgeOverflow, Layout, Located, Monitor, MonitorId, ParseDeviceIdError,
-    Reconcile,
+    Cell, Device, DeviceId, Displaced, EdgeOverflow, Layout, Located, Monitor, MonitorId,
+    ParseDeviceIdError, Reconcile,
 };
 pub use resolve::Motion;
 
