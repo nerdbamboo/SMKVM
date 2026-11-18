@@ -617,6 +617,9 @@ impl Daemon {
                 info!(machine = %name.unwrap_or_default(), "machine can take input again");
                 self.handle(Event::ClientResumed { device })
             }
+            ClientControl::PointerHeld { held, at } => {
+                self.handle(Event::ClientPointerHeld { device, held, at })
+            }
             // A drag notice names no machine; the one with the cursor is the
             // one it is for, and only the server knows which that is.
             ClientControl::Bulk(Bulk::Dragging { seq }) => self.dragging(seq),

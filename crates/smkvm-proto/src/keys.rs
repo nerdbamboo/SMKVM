@@ -22,6 +22,8 @@ impl Key {
         self.0 >= 0xE0 && self.0 <= 0xE7
     }
 
+    /// Scroll Lock, which pins the cursor to the machine it is on.
+    pub const SCROLL_LOCK: Key = Key(0x47);
     pub const LEFT_CTRL: Key = Key(0xE0);
     pub const LEFT_SHIFT: Key = Key(0xE1);
     pub const LEFT_ALT: Key = Key(0xE2);

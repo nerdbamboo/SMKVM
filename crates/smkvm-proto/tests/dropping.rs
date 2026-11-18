@@ -33,6 +33,7 @@ fn every_kind() -> Vec<ServerControl> {
         },
         ServerControl::Leave,
         ServerControl::MoveTo { x: 10, y: 20 },
+        ServerControl::MoveBy { dx: 3, dy: -4 },
         ServerControl::Button {
             button: MouseButton::Left,
             down: true,
@@ -75,6 +76,9 @@ fn only_the_messages_a_later_one_repeats_may_be_lost() {
             // A machine that misses this goes on believing the cursor is
             // elsewhere and discards everything sent afterwards.
             ServerControl::Enter { .. } | ServerControl::Leave => false,
+            // Nothing later repeats a relative step: a lost one is a game's
+            // view that turned less than the hand did.
+            ServerControl::MoveBy { .. } => false,
             // A press with no release is a key held down on a machine nobody
             // is looking at.
             ServerControl::Button { .. } | ServerControl::KeyEvent { .. } => false,

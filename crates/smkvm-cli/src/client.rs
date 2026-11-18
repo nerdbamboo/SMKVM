@@ -280,6 +280,19 @@ async fn session(
                 }
             }
         }
+        // A game taking hold of the pointer changes what the server should
+        // send, so it is looked at between messages -- rate-limited inside,
+        // since every movement is a message.
+        let mut told = Ok(());
+        for ClientAction::Send(reply) in client.look_for_hold(Instant::now()) {
+            if let Err(e) = writer.send(&reply).await {
+                told = Err(e);
+                break;
+            }
+        }
+        if let Err(e) = told {
+            break Err(e.into());
+        }
         if client.is_active() != had_cursor {
             had_cursor = client.is_active();
             sharing.cursor_here(had_cursor, Instant::now());

@@ -157,6 +157,10 @@ enum ServiceAction {
 }
 
 fn main() -> Result<()> {
+    // First, before anything asks Windows about displays or the pointer: the
+    // answers depend on it.
+    #[cfg(windows)]
+    smkvm_input::platform::windows::declare_dpi_aware();
     let cli = Cli::parse();
     start_logging(cli.verbose, cli.log_file.clone(), cli.unattended)?;
 

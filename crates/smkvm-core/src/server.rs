@@ -77,6 +77,13 @@ pub enum Event {
     ClientResumed {
         device: DeviceId,
     },
+    /// An application on a machine has taken hold of the pointer, or let it
+    /// go; `at` is where it was let go, in that machine's coordinates.
+    ClientPointerHeld {
+        device: DeviceId,
+        held: bool,
+        at: Option<Point>,
+    },
     /// Nothing happened, but time passed. Drives the edge-hold timing.
     Tick,
 }
@@ -172,6 +179,17 @@ pub struct Server {
     buttons: BTreeSet<MouseButton>,
 
     pending: Option<Pending>,
+    /// The machine with the cursor, while an application there holds the
+    /// pointer. Motion goes to it as the mouse's own counts and the cursor
+    /// stays there, as it would with a mouse plugged into it; cleared
+    /// whenever the cursor leaves it by any other way.
+    held: Option<DeviceId>,
+    /// Pinned with Scroll Lock: the cursor stays on whichever machine it is
+    /// on, every edge a wall, until Scroll Lock is pressed again. For a game
+    /// that steers by a visible pointer pushed against the screen's edge and
+    /// neither hides nor confines it, so nothing could tell it from someone
+    /// heading for the next machine.
+    pinned: bool,
     /// When the edge was last struck, for double-tap.
     last_tap: Option<(Instant, DeviceId)>,
     /// The arrangement the configuration asks for. Applied as each machine
@@ -216,6 +234,8 @@ impl Server {
             keys: BTreeSet::new(),
             buttons: BTreeSet::new(),
             pending: None,
+            held: None,
+            pinned: false,
             last_tap: None,
             placements: Vec::new(),
             moves: 0,
@@ -389,6 +409,9 @@ impl Server {
                 self.client_suspended(device, reason, &mut out)
             }
             Event::ClientResumed { device } => self.client_resumed(device, &mut out),
+            Event::ClientPointerHeld { device, held, at } => {
+                self.client_pointer_held(device, held, at)
+            }
             Event::Tick => self.settle_pending(now, &mut out),
         }
         out
@@ -410,7 +433,37 @@ impl Server {
     }
 
     fn pointer_relative(&mut self, dx: i32, dy: i32, now: Instant, out: &mut Vec<Action>) {
+        if self.held.is_some() && self.held == Some(self.active) && self.active != self.local {
+            // A game has the pointer there. It wants the hand's motion, not a
+            // position, and an edge is not a way out: the person reaching the
+            // side of the screen is turning, not leaving. The tracked cursor
+            // stays put until the pointer is let go and says where it is.
+            out.push(Action::Send {
+                to: self.active,
+                msg: ServerControl::MoveBy { dx, dy },
+            });
+            return;
+        }
         self.advance(dx, dy, now, out);
+    }
+
+    fn client_pointer_held(&mut self, device: DeviceId, held: bool, at: Option<Point>) {
+        if device != self.active || device == self.local {
+            // Said by a machine the cursor has already left, which forgot the
+            // hold when it did.
+            return;
+        }
+        if held {
+            tracing::info!(machine = %self.name_of(device), "an application there holds the pointer; the cursor stays until it lets go");
+            self.pending = None;
+            self.held = Some(device);
+            return;
+        }
+        tracing::info!(machine = %self.name_of(device), at = ?at.map(|p| (p.x, p.y)), "the pointer was let go there");
+        self.held = None;
+        if let Some(global) = at.and_then(|p| self.device_to_global(device, p.x, p.y)) {
+            self.cursor = global;
+        }
     }
 
     /// Move the authoritative cursor and deal with whatever that implies.
@@ -452,6 +505,12 @@ impl Server {
             self.pending = None;
             self.cursor = motion.global;
             self.deliver_position(&motion.located, out);
+            return;
+        }
+
+        if self.pinned {
+            self.pending = None;
+            self.stop_at_edge(motion.global, out);
             return;
         }
 
@@ -593,6 +652,7 @@ impl Server {
         );
         self.pending = None;
         self.last_tap = None;
+        self.held = None;
         self.cursor = global;
         self.active = target;
 
@@ -681,6 +741,19 @@ impl Server {
     }
 
     fn key(&mut self, key: Key, down: bool, repeat: bool, out: &mut Vec<Action>) {
+        if key == Key::SCROLL_LOCK && down && !repeat {
+            self.pinned = !self.pinned;
+            self.pending = None;
+            tracing::info!(
+                on = %self.name_of(self.active),
+                "{}",
+                if self.pinned {
+                    "the cursor is pinned to this machine; Scroll Lock again lets it go"
+                } else {
+                    "the cursor is free to cross again"
+                }
+            );
+        }
         if down {
             self.keys.insert(key);
         } else {
@@ -795,6 +868,13 @@ impl Server {
     fn recall_cursor(&mut self, out: &mut Vec<Action>) {
         self.pending = None;
         self.last_tap = None;
+        self.held = None;
+        // A pin outliving the machine it pinned to looks, from the chair,
+        // exactly like crossing being broken.
+        if self.pinned {
+            self.pinned = false;
+            tracing::info!("the cursor came home, so it is no longer pinned");
+        }
         self.active = self.local;
         self.mode = PointerMode::Local;
 
@@ -837,10 +917,15 @@ impl Server {
 
     /// Where a position in the server's own coordinates sits globally.
     fn local_to_global(&self, x: i32, y: i32) -> Option<Point> {
+        self.device_to_global(self.local, x, y)
+    }
+
+    /// Where a position in a machine's own coordinates sits globally.
+    fn device_to_global(&self, device: DeviceId, x: i32, y: i32) -> Option<Point> {
         let cells = self.layout.cells();
         let cell = cells
             .iter()
-            .filter(|c| c.device == self.local)
+            .filter(|c| c.device == device)
             .find(|c| c.local.contains(Point::new(x, y)))?;
         Some(smkvm_layout::map_point(
             &cell.local,

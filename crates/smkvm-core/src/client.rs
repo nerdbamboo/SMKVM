@@ -5,9 +5,18 @@
 //! stops being in charge. A key still held on a machine the user has walked
 //! away from is the failure this is built around.
 
+use std::time::{Duration, Instant};
+
 use smkvm_input::{Inject, InputError, Tracked};
-use smkvm_layout::Monitor;
+use smkvm_layout::{Monitor, Point};
 use smkvm_proto::{ClientControl, ServerControl, SuspendReason};
+
+/// How often, while the cursor is here, to look at whether an application has
+/// taken hold of the pointer. A game that has and is still being sent
+/// positions turns its view by nothing, and lets the cursor slide off the
+/// screen, for as long as nobody has looked; a twentieth of a second of that
+/// goes unnoticed, and the look itself costs a few system calls.
+pub const LOOK_FOR_HOLD: Duration = Duration::from_millis(50);
 
 /// What the client should send back.
 #[derive(Debug, Clone, PartialEq)]
@@ -25,6 +34,10 @@ pub struct Client<I: Inject> {
     /// landing, which from the person's side is a pointer that has stopped;
     /// throwing the error away is how that went unexplained.
     refused: Option<InputError>,
+    /// Whether the server was last told an application here holds the
+    /// pointer, and when that was last looked at.
+    held: bool,
+    hold_looked: Option<Instant>,
 }
 
 impl<I: Inject> Client<I> {
@@ -34,6 +47,8 @@ impl<I: Inject> Client<I> {
             active: false,
             suspended: None,
             refused: None,
+            held: false,
+            hold_looked: None,
         }
     }
 
@@ -66,6 +81,42 @@ impl<I: Inject> Client<I> {
         &mut self.input
     }
 
+    /// Look, at most every [`LOOK_FOR_HOLD`], at whether an application has
+    /// taken hold of the pointer or let it go, and say so when that changes.
+    ///
+    /// Only while the cursor is here: a pointer this machine has hidden
+    /// because the cursor went elsewhere is not one anything is holding. The
+    /// server forgets a hold when the cursor leaves, so this does too,
+    /// without a word.
+    pub fn look_for_hold(&mut self, now: Instant) -> Vec<ClientAction> {
+        if !self.deliverable() {
+            self.held = false;
+            return Vec::new();
+        }
+        if let Some(then) = self.hold_looked {
+            if now.saturating_duration_since(then) < LOOK_FOR_HOLD {
+                return Vec::new();
+            }
+        }
+        self.hold_looked = Some(now);
+        let held = self.input.inner_mut().pointer_held();
+        if held == self.held {
+            return Vec::new();
+        }
+        self.held = held;
+        let at = if held {
+            tracing::info!(
+                "an application has taken hold of the pointer; moving it by the mouse's own motion"
+            );
+            None
+        } else {
+            let at = self.input.inner_mut().pointer_position();
+            tracing::info!(?at, "the pointer has been let go");
+            at.map(|(x, y)| Point::new(x, y))
+        };
+        vec![ClientAction::Send(ClientControl::PointerHeld { held, at })]
+    }
+
     /// Tell the server what displays this machine has.
     pub fn report_monitors(&self, monitors: Vec<Monitor>) -> ClientAction {
         ClientAction::Send(ClientControl::Monitors { monitors })
@@ -81,6 +132,7 @@ impl<I: Inject> Client<I> {
             return Vec::new();
         }
         self.suspended = Some(reason);
+        self.held = false;
         // Anything held would otherwise stay held for as long as the prompt is
         // up, and possibly past it.
         let _ = self.input.release_all();
@@ -102,6 +154,7 @@ impl<I: Inject> Client<I> {
     /// gets stranded.
     pub fn disconnected(&mut self) {
         self.active = false;
+        self.held = false;
         let _ = self.input.release_all();
         // Whatever happened to the link, this machine's own pointer is its own
         // again: leaving it out of the way would strand the person without one,
@@ -140,6 +193,7 @@ impl<I: Inject> Client<I> {
             }
             ServerControl::Leave => {
                 self.active = false;
+                self.held = false;
                 let _ = self.input.release_all();
                 tracing::info!("the cursor left");
                 // Out of sight, so it stops looking like a pointer the person
@@ -152,6 +206,14 @@ impl<I: Inject> Client<I> {
             ServerControl::MoveTo { x, y } => {
                 if self.deliverable() {
                     let moved = self.input.move_to(x, y);
+                    self.note(moved);
+                    let _ = self.input.flush();
+                }
+                Vec::new()
+            }
+            ServerControl::MoveBy { dx, dy } => {
+                if self.deliverable() {
+                    let moved = self.input.move_by(dx, dy);
                     self.note(moved);
                     let _ = self.input.flush();
                 }

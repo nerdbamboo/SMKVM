@@ -666,3 +666,166 @@ fn the_wall_appears_when_a_machine_goes_and_lifts_when_it_returns() {
     assert_eq!(m.located.device, desk);
     assert_ne!(m.located.device, win);
 }
+
+// --- a game holding the pointer -------------------------------------------
+
+/// The cursor on the client, a little in from its left edge.
+fn on_the_client(server: &mut Server) {
+    centre(server);
+    server.handle(Event::PointerBy { dx: 1060, dy: 0 }, now());
+    assert_eq!(server.cursor(), Point::new(2020, 540));
+}
+
+fn hold(server: &mut Server, client: DeviceId, held: bool, at: Option<Point>) -> Vec<Action> {
+    server.handle(
+        Event::ClientPointerHeld {
+            device: client,
+            held,
+            at,
+        },
+        now(),
+    )
+}
+
+#[test]
+fn a_held_pointer_is_sent_the_mouse_motion_and_never_leaves() {
+    let (mut server, _, client) = two_machines(Settings::default());
+    on_the_client(&mut server);
+    hold(&mut server, client, true, None);
+
+    // Far past the left edge, where the server's screen is.
+    let actions = server.handle(Event::PointerBy { dx: -3000, dy: 7 }, now());
+    assert_eq!(
+        sent_to(&actions, client),
+        vec![ServerControl::MoveBy { dx: -3000, dy: 7 }],
+        "a game turning is sent the turn, not a position, and not a Leave"
+    );
+    assert_eq!(server.active(), client);
+    assert!(local_actions(&actions).is_empty(), "{actions:?}");
+}
+
+#[test]
+fn letting_go_picks_up_from_where_the_pointer_was_let_go() {
+    let (mut server, _, client) = two_machines(Settings::default());
+    on_the_client(&mut server);
+    hold(&mut server, client, true, None);
+    server.handle(Event::PointerBy { dx: 50, dy: 50 }, now());
+
+    hold(&mut server, client, false, Some(Point::new(10, 20)));
+    assert_eq!(server.cursor(), Point::new(1930, 20));
+    let actions = server.handle(Event::PointerBy { dx: -20, dy: 0 }, now());
+    assert_eq!(server.active(), dev(1), "positions and crossing are back");
+    assert!(matches!(
+        sent_to(&actions, client).as_slice(),
+        [ServerControl::Leave]
+    ));
+}
+
+#[test]
+fn a_hold_said_by_a_machine_without_the_cursor_is_ignored() {
+    let (mut server, local, client) = two_machines(Settings::default());
+    centre(&mut server);
+    hold(&mut server, client, true, None);
+    // Crossing works as ever, and positions -- not motion -- follow.
+    server.handle(Event::PointerBy { dx: 1000, dy: 0 }, now());
+    assert_eq!(server.active(), client);
+    let actions = server.handle(Event::PointerBy { dx: 5, dy: 0 }, now());
+    assert!(matches!(
+        sent_to(&actions, client).as_slice(),
+        [ServerControl::MoveTo { .. }]
+    ));
+    let _ = local;
+}
+
+#[test]
+fn a_hold_ends_when_the_cursor_is_taken_back() {
+    let (mut server, local, client) = two_machines(Settings::default());
+    on_the_client(&mut server);
+    hold(&mut server, client, true, None);
+    server.handle(
+        Event::ClientSuspended {
+            device: client,
+            reason: SuspendReason::SecureDesktop,
+        },
+        now(),
+    );
+    assert_eq!(server.active(), local);
+    server.handle(Event::ClientResumed { device: client }, now());
+    // Back over: positions again, since the hold was forgotten.
+    server.handle(Event::PointerBy { dx: 2000, dy: 0 }, now());
+    assert_eq!(server.active(), client);
+    let actions = server.handle(Event::PointerBy { dx: 5, dy: 0 }, now());
+    assert!(matches!(
+        sent_to(&actions, client).as_slice(),
+        [ServerControl::MoveTo { .. }]
+    ));
+}
+
+// --- Scroll Lock ------------------------------------------------------------
+
+fn scroll_lock(server: &mut Server) -> Vec<Action> {
+    let mut out = server.handle(
+        Event::Key {
+            key: Key::SCROLL_LOCK,
+            down: true,
+            repeat: false,
+        },
+        now(),
+    );
+    out.extend(server.handle(
+        Event::Key {
+            key: Key::SCROLL_LOCK,
+            down: false,
+            repeat: false,
+        },
+        now(),
+    ));
+    out
+}
+
+#[test]
+fn scroll_lock_pins_the_cursor_and_lets_it_go_again() {
+    let (mut server, local, client) = two_machines(Settings::default());
+    on_the_client(&mut server);
+    let pressed = scroll_lock(&mut server);
+    // The key itself still reaches the machine, which may want it.
+    assert_eq!(sent_to(&pressed, client).len(), 2);
+
+    let actions = server.handle(Event::PointerBy { dx: -500, dy: 0 }, now());
+    assert_eq!(server.active(), client, "pinned: the edge is a wall");
+    assert_eq!(
+        sent_to(&actions, client),
+        vec![ServerControl::MoveTo { x: 0, y: 540 }],
+        "it still travels to the edge, as a game panning there wants"
+    );
+
+    scroll_lock(&mut server);
+    server.handle(Event::PointerBy { dx: -5, dy: 0 }, now());
+    assert_eq!(server.active(), local);
+}
+
+#[test]
+fn a_held_scroll_lock_repeating_does_not_flip_the_pin() {
+    let (mut server, _, client) = two_machines(Settings::default());
+    on_the_client(&mut server);
+    server.handle(
+        Event::Key {
+            key: Key::SCROLL_LOCK,
+            down: true,
+            repeat: false,
+        },
+        now(),
+    );
+    for _ in 0..3 {
+        server.handle(
+            Event::Key {
+                key: Key::SCROLL_LOCK,
+                down: true,
+                repeat: true,
+            },
+            now(),
+        );
+    }
+    server.handle(Event::PointerBy { dx: -3000, dy: 0 }, now());
+    assert_eq!(server.active(), client);
+}

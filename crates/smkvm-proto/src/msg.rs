@@ -110,6 +110,24 @@ pub enum ClientControl {
     Goodbye,
     /// Clipboard or file traffic.
     Bulk(Bulk),
+    /// An application here has taken hold of the pointer -- a game that hides
+    /// it and reads the mouse's own motion, or one that confines it to its
+    /// window -- or has let go of it again.
+    ///
+    /// While held, the server sends [`ServerControl::MoveBy`] instead of
+    /// positions and keeps the cursor on this machine, as a mouse plugged in
+    /// here would behave. `at` is where the pointer is on letting go, in this
+    /// machine's coordinates, so the server can pick up from there.
+    ///
+    /// Added after version 3 without changing it, as the last variant: an
+    /// older client keeps working with a newer server, which sends
+    /// [`ServerControl::MoveBy`] only to a client that said this. The other
+    /// way round does not hold -- an older server cannot decode this and drops
+    /// the link -- so the server is updated first.
+    PointerHeld {
+        held: bool,
+        at: Option<Point>,
+    },
 }
 
 /// Messages a server sends.
@@ -167,6 +185,13 @@ pub enum ServerControl {
     Goodbye,
     /// Clipboard or file traffic.
     Bulk(Bulk),
+    /// Relative pointer motion, the mouse's own counts. Sent only to a client
+    /// that has said [`ClientControl::PointerHeld`], so an older client never
+    /// sees it.
+    MoveBy {
+        dx: i32,
+        dy: i32,
+    },
 }
 
 impl ServerControl {
