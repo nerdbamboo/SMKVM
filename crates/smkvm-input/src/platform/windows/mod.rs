@@ -537,16 +537,20 @@ pub fn can_inject() -> bool {
 ///
 /// Two signs, either enough. The pointer confined to less than the whole
 /// desktop: a game in full screen does that, and so does one that keeps the
-/// pointer in its window. Or the pointer hidden while the window in front
+/// pointer in its window. Or the pointer hidden inside a window in front that
 /// fills its monitor: a game that steers by the mouse's motion hides it and
 /// puts it back in the middle every frame. A pointer hidden over an ordinary
 /// window is someone typing with "hide pointer while typing" on, and does
-/// not count; nor does one Windows suppressed after touch or pen input, nor
-/// any on a machine with no mouse, where hidden is simply how Windows leaves
-/// the pointer. A window's own rectangle is taken from the compositor, since
-/// the one Windows reports includes invisible borders that make a maximized
-/// window look larger than its monitor.
+/// not count; nor does one hidden outside the window in front, which is a
+/// program drawing its own pointer over some other screen; nor one Windows
+/// suppressed after touch or pen input, nor any on a machine with no mouse,
+/// where hidden is simply how Windows leaves the pointer. The rectangles are
+/// weighed in [`crate::hold::hidden_pointer_held`]. A window's own rectangle
+/// is taken from the compositor, since the one Windows reports includes
+/// invisible borders that make a maximized window look larger than its
+/// monitor.
 mod held {
+    use smkvm_layout::{Point, Rect};
     use windows::Win32::Foundation::RECT;
     use windows::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_EXTENDED_FRAME_BOUNDS};
     use windows::Win32::Graphics::Gdi::{
@@ -558,6 +562,11 @@ mod held {
     };
 
     use super::virtual_desktop;
+    use crate::hold::hidden_pointer_held;
+
+    fn rect(r: RECT) -> Rect {
+        Rect::new(r.left, r.top, r.right - r.left, r.bottom - r.top)
+    }
 
     pub(super) fn by_foreground() -> bool {
         confined() || hidden_over_full_screen()
@@ -580,36 +589,37 @@ mod held {
     }
 
     fn hidden_over_full_screen() -> bool {
-        let mut info = CURSORINFO {
+        let mut cursor = CURSORINFO {
             cbSize: std::mem::size_of::<CURSORINFO>() as u32,
             ..Default::default()
         };
-        // SAFETY: `info` is a valid out-parameter with its size filled in.
-        if unsafe { GetCursorInfo(&mut info) }.is_err() {
+        // SAFETY: `cursor` is a valid out-parameter with its size filled in.
+        if unsafe { GetCursorInfo(&mut cursor) }.is_err() {
             return false;
         }
         // Hidden means no flag at all: CURSOR_SUPPRESSED is touch or pen.
-        if info.flags.0 != 0 {
+        if cursor.flags.0 != 0 {
             return false;
         }
         // SAFETY: a plain query of a system metric.
         if unsafe { GetSystemMetrics(SM_MOUSEPRESENT) } == 0 {
             return false;
         }
+        let pointer = Point::new(cursor.ptScreenPos.x, cursor.ptScreenPos.y);
         // SAFETY: plain queries of window handles and their rectangles.
         unsafe {
             let window = GetForegroundWindow();
             if window.is_invalid() || window == GetDesktopWindow() || window == GetShellWindow() {
                 return false;
             }
-            let mut rect = RECT::default();
+            let mut drawn = RECT::default();
             let framed = DwmGetWindowAttribute(
                 window,
                 DWMWA_EXTENDED_FRAME_BOUNDS,
-                &mut rect as *mut RECT as *mut _,
+                &mut drawn as *mut RECT as *mut _,
                 std::mem::size_of::<RECT>() as u32,
             );
-            if framed.is_err() && GetWindowRect(window, &mut rect).is_err() {
+            if framed.is_err() && GetWindowRect(window, &mut drawn).is_err() {
                 return false;
             }
             let monitor = MonitorFromWindow(window, MONITOR_DEFAULTTONULL);
@@ -623,11 +633,7 @@ mod held {
             if !GetMonitorInfoW(monitor, &mut info).as_bool() {
                 return false;
             }
-            let m = info.rcMonitor;
-            rect.left <= m.left
-                && rect.top <= m.top
-                && rect.right >= m.right
-                && rect.bottom >= m.bottom
+            hidden_pointer_held(rect(drawn), rect(info.rcMonitor), pointer)
         }
     }
 }

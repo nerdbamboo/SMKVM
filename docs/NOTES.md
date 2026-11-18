@@ -251,6 +251,17 @@ say what each one was. What remains:
 - **The server reads its own displays once, at startup.** Clients now
   report a change; a change to the server's own screens still needs a
   restart.
+- **A program that draws its own pointer can still pass for a game.** A
+  Windows client takes the pointer to be held -- and the server then sends
+  it the mouse's motion rather than positions, and keeps the cursor there
+  until it is let go -- when the pointer is confined, or hidden inside a
+  window in front that fills its monitor. A program that hides the system
+  pointer to draw its own over one screen, as one mirroring screens into a
+  headset does, used to pass for a game whenever any window in front filled
+  any screen; now the hidden pointer has to be inside that window. What is
+  left is the window in front filling the very screen the program hides the
+  pointer on -- a video or a browser in full screen there. What would
+  settle it is the program saying that the pointer is hidden on its behalf.
 
 ## Traps that have already cost time
 

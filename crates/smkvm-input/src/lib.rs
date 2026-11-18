@@ -14,6 +14,7 @@
 // other module is held to the same rule this crate started with.
 #![deny(unsafe_code)]
 
+pub mod hold;
 pub mod keymap;
 pub mod platform;
 
