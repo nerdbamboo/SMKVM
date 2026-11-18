@@ -291,6 +291,16 @@ fn key(device: DeviceId, monitor: &MonitorId) -> String {
     format!("{}/{}", device.to_hex(), monitor.as_str())
 }
 
+/// Where automatic placement puts a monitor.
+struct Spot {
+    placed: Rect,
+    /// The place beside its siblings it wanted, and what stood there, when
+    /// that place was taken.
+    crowded: Option<(Rect, Rect)>,
+    /// Whether its machine has a screen fixed in place that it follows.
+    follows: bool,
+}
+
 /// Where a screen at `local` goes when a sibling at `anchor_local` is shown
 /// at `anchor_global`: the same offset from it, at the scale it is shown at.
 ///
@@ -534,39 +544,59 @@ impl Layout {
     /// and lands against it rather than half a screen away. A device with no
     /// placements at all is appended as a block to the right of everything
     /// else, preserving its internal arrangement, and so is a monitor whose
-    /// spot beside its siblings is taken.
+    /// spot beside its siblings is taken -- one following a fixed screen at
+    /// the height and the scale it wanted, and only once its machine's
+    /// screens that do fit are placed.
     pub fn auto_place(&mut self) -> Vec<Displaced> {
         let mut displaced = Vec::new();
+        let mut later = Vec::new();
         // Collected up front, but each spot is worked out against the
         // placements made so far, so siblings placed in this pass can act as
         // anchors for the ones after them.
         for (device, monitor) in self.unplaced() {
-            let Some((placed, crowded)) = self.auto_rect(device, &monitor) else {
+            let Some(spot) = self.auto_rect(device, &monitor) else {
                 continue;
             };
-            if let Some((wanted, overlapped)) = crowded {
-                displaced.push(Displaced {
-                    device,
-                    monitor: monitor.clone(),
-                    wanted,
-                    overlapped,
-                    placed,
-                });
+            // Sent to the right of the desk early, one that does not fit can
+            // stand where a sibling listed after it belongs, and push that
+            // one out as well.
+            if spot.crowded.is_some() && spot.follows {
+                later.push((device, monitor));
+                continue;
             }
-            let k = key(device, &monitor);
-            self.placements.insert(k.clone(), placed);
-            self.automatic.insert(k);
+            self.settle(device, monitor, spot, &mut displaced);
+        }
+        for (device, monitor) in later {
+            if let Some(spot) = self.auto_rect(device, &monitor) {
+                self.settle(device, monitor, spot, &mut displaced);
+            }
         }
         displaced
     }
 
-    /// Where an unplaced monitor goes; and, when its spot beside its siblings
-    /// was taken, that spot and what was in it.
-    fn auto_rect(
-        &self,
+    fn settle(
+        &mut self,
         device: DeviceId,
-        monitor: &MonitorId,
-    ) -> Option<(Rect, Option<(Rect, Rect)>)> {
+        monitor: MonitorId,
+        spot: Spot,
+        displaced: &mut Vec<Displaced>,
+    ) {
+        let k = key(device, &monitor);
+        if let Some((wanted, overlapped)) = spot.crowded {
+            displaced.push(Displaced {
+                device,
+                monitor,
+                wanted,
+                overlapped,
+                placed: spot.placed,
+            });
+        }
+        self.placements.insert(k.clone(), spot.placed);
+        self.automatic.insert(k);
+    }
+
+    /// Where an unplaced monitor goes.
+    fn auto_rect(&self, device: DeviceId, monitor: &MonitorId) -> Option<Spot> {
         let dev = self.device(device)?;
         let mon = dev.monitor(monitor)?;
 
@@ -598,23 +628,40 @@ impl Layout {
                     && !(follows && k.starts_with(&mine) && !here.contains(*k))
             });
             match in_the_way {
-                None => return Some((candidate, None)),
+                None => {
+                    return Some(Spot {
+                        placed: candidate,
+                        crowded: None,
+                        follows,
+                    })
+                }
                 Some((_, r)) => crowded = Some((candidate, *r)),
             }
         }
 
-        // Otherwise append to the right of everything placed so far, keeping
-        // this device's monitors in their local arrangement.
+        // Otherwise append to the right of everything placed so far: one
+        // that follows a fixed screen at the height and scale it wanted, so
+        // it still lines up with the row it belonged in; anything else
+        // keeping its device's monitors in their local arrangement.
         let bounds = self.bounds();
         let base_x = if bounds.is_empty() { 0 } else { bounds.right() };
-        let dev_local = dev.local_bounds();
-        let placed = Rect::new(
-            base_x + (mon.local.x - dev_local.x),
-            mon.local.y - dev_local.y,
-            mon.local.w,
-            mon.local.h,
-        );
-        Some((placed, crowded))
+        let placed = match crowded {
+            Some((wanted, _)) if follows => Rect::new(base_x, wanted.y, wanted.w, wanted.h),
+            _ => {
+                let dev_local = dev.local_bounds();
+                Rect::new(
+                    base_x + (mon.local.x - dev_local.x),
+                    mon.local.y - dev_local.y,
+                    mon.local.w,
+                    mon.local.h,
+                )
+            }
+        };
+        Some(Spot {
+            placed,
+            crowded,
+            follows,
+        })
     }
 
     /// The sibling a device's other screens are placed beside: one here,

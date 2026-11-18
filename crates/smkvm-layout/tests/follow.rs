@@ -196,8 +196,58 @@ fn a_grid_wider_than_the_space_beside_it_says_what_did_not_fit() {
         assert!(d.wanted.overlaps(&DESKTOP_AT));
         assert!(!d.placed.overlaps(&DESKTOP_AT));
         assert_eq!(at(&layout, d.monitor.as_str()), d.placed);
+        // Still in the row it belonged in, at its scale.
+        assert_eq!(
+            (d.placed.y, d.placed.w, d.placed.h),
+            (d.wanted.y, d.wanted.w, d.wanted.h)
+        );
     }
     assert_eq!(at(&layout, "v-2-2"), Rect::new(3840, 360, 1280, 720));
+    no_overlaps(&layout);
+}
+
+#[test]
+fn what_does_not_fit_does_not_push_out_what_does() {
+    // Another machine's screen above and to the left as well, which the
+    // first screen of the grid -- listed first -- runs into. Sent to the
+    // right of the desk at once, it stood where the grid's top-right
+    // screens belonged and pushed them out after it.
+    let mut layout = desk();
+    layout.report_monitors(dev(3), "upstairs", vec![screen("m0", 0, 0, 1920, 1080)]);
+    let upstairs = Rect::new(2952, 0, 1920, 1080);
+    assert!(layout.place_rect(dev(3), &mid("m0"), upstairs));
+
+    let mut screens = vec![glasses()];
+    for dy in -2..=2 {
+        for dx in -2..=2 {
+            if (dx, dy) != (0, 0) {
+                screens.push(screen(
+                    &format!("v{dx}{dy}"),
+                    dx * 1920,
+                    dy * 1080,
+                    1920,
+                    1080,
+                ));
+            }
+        }
+    }
+    let displaced = report(&mut layout, screens.clone());
+
+    let mut out: Vec<String> = displaced.iter().map(|d| d.monitor.to_string()).collect();
+    out.sort();
+    assert_eq!(out, vec!["v-2-1", "v-2-2", "v-20"]);
+    for s in &screens[1..] {
+        if out.iter().any(|d| *d == s.id.as_str()) {
+            continue;
+        }
+        let want = Rect::new(
+            GLASSES_AT.x + s.local.x * 2 / 3,
+            GLASSES_AT.y + s.local.y * 2 / 3,
+            1280,
+            720,
+        );
+        assert_eq!(at(&layout, s.id.as_str()), want, "{} was pushed out", s.id);
+    }
     no_overlaps(&layout);
 }
 
