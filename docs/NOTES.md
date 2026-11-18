@@ -375,6 +375,17 @@ an administrator window in front looked identical to every other stopped
 pointer. Every refusal is now noticed and explained in the log. If a pointer
 stops on a Windows client and the log says nothing, look there first.
 
+**A Windows display output lists monitors it is not showing.** A monitor's
+name is asked of the output it is on, and an output goes on listing a
+monitor that was once there, attached but not active. With a laptop's own
+panel switched off, every output of its GPU listed the panel, and the one
+showing the AR glasses listed it first; taking the first named the glasses
+after the panel, in the server's log, its placements and the GUI alike.
+`stable_id` now names the active one (`smkvm-input::output`). When a
+machine's screens are reported under the wrong names, list each output's
+monitors with their state flags (`EnumDisplayDevices` on `\\.\DISPLAYn`)
+before suspecting anything else.
+
 **Flushing an X message is not the same as the server having acted on it.**
 The catcher sent `XdndFinished` and let its connection go; a server that
 reads those bytes together with the end of the connection may drop them, and

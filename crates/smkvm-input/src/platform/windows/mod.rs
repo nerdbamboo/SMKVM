@@ -11,8 +11,8 @@ use smkvm_layout::{Monitor, Rect};
 use smkvm_proto::{Key, MouseButton, Scroll};
 use windows::Win32::Foundation::{BOOL, LPARAM, POINT, RECT, TRUE};
 use windows::Win32::Graphics::Gdi::{
-    EnumDisplayDevicesW, EnumDisplayMonitors, GetMonitorInfoW, DISPLAY_DEVICEW, HDC, HMONITOR,
-    MONITORINFO, MONITORINFOEXW,
+    EnumDisplayDevicesW, EnumDisplayMonitors, GetMonitorInfoW, DISPLAY_DEVICEW,
+    DISPLAY_DEVICE_ACTIVE, HDC, HMONITOR, MONITORINFO, MONITORINFOEXW,
 };
 use windows::Win32::UI::Accessibility::MOUSEKEYS;
 use windows::Win32::UI::Input::KeyboardAndMouse::{GetKeyState, VK_NUMLOCK};
@@ -482,29 +482,43 @@ impl Monitors for WindowsInput {
 ///
 /// The device interface path contains the monitor's own hardware identity and
 /// the port it is on, so it stays put.
+///
+/// It is asked of the output, which can list monitors it is not showing --
+/// see [`crate::output`] -- so every one is asked for and the one shown is
+/// named.
 fn stable_id(adapter: &[u16; 32]) -> Option<String> {
-    let mut device = DISPLAY_DEVICEW {
-        cb: std::mem::size_of::<DISPLAY_DEVICEW>() as u32,
-        ..Default::default()
-    };
-    // SAFETY: both arguments are correctly sized and live for the call.
-    let ok = unsafe {
-        EnumDisplayDevicesW(
-            windows::core::PCWSTR(adapter.as_ptr()),
-            0,
-            &mut device,
-            EDD_GET_DEVICE_INTERFACE_NAME,
-        )
-    };
-    if !ok.as_bool() {
-        return None;
+    // An output lists a handful at most; the bound only keeps a misbehaving
+    // driver from making this go on for ever.
+    const MOST: u32 = 16;
+    let mut listed = Vec::new();
+    for index in 0..MOST {
+        let mut device = DISPLAY_DEVICEW {
+            cb: std::mem::size_of::<DISPLAY_DEVICEW>() as u32,
+            ..Default::default()
+        };
+        // SAFETY: both arguments are correctly sized and live for the call.
+        let ok = unsafe {
+            EnumDisplayDevicesW(
+                windows::core::PCWSTR(adapter.as_ptr()),
+                index,
+                &mut device,
+                EDD_GET_DEVICE_INTERFACE_NAME,
+            )
+        };
+        if !ok.as_bool() {
+            break;
+        }
+        let id = String::from_utf16_lossy(&device.DeviceID);
+        listed.push((
+            (device.StateFlags & DISPLAY_DEVICE_ACTIVE) != 0,
+            id.trim_end_matches('\0').trim().to_string(),
+        ));
     }
-    let id = String::from_utf16_lossy(&device.DeviceID);
-    let id = id.trim_end_matches('\0').trim();
-    if id.is_empty() {
-        return None;
-    }
-    Some(id.to_string())
+    let listed: Vec<(bool, &str)> = listed
+        .iter()
+        .map(|(active, id)| (*active, id.as_str()))
+        .collect();
+    crate::output::shown(&listed).map(str::to_string)
 }
 
 /// Would an injection land right now?

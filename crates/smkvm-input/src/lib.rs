@@ -16,6 +16,7 @@
 
 pub mod hold;
 pub mod keymap;
+pub mod output;
 pub mod platform;
 
 use std::collections::BTreeSet;
