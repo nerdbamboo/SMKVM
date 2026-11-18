@@ -393,6 +393,49 @@ fn a_display_change_leaves_the_cursor_somewhere_real() {
 }
 
 #[test]
+fn a_screen_a_machine_adds_while_connected_can_be_reached() {
+    // The server's half of a client telling it of a screen added after it
+    // connected. Until told, the cursor goes no further than the screen it
+    // knew of; told, the server places the new one and sends the cursor on.
+    let (mut server, _, client) = two_machines(Settings::default());
+    centre(&mut server);
+    server.handle(Event::PointerBy { dx: 1000, dy: 0 }, now());
+    assert_eq!(server.active(), client);
+
+    server.handle(Event::PointerBy { dx: 3000, dy: 0 }, now());
+    let on = server
+        .layout()
+        .locate(server.cursor())
+        .expect("on a screen");
+    assert_eq!((on.device, on.monitor.as_str()), (client, "m0"));
+
+    server.handle(
+        Event::ClientMonitors {
+            device: client,
+            monitors: vec![
+                Monitor::new("m0", Rect::new(0, 0, 1920, 1080)),
+                Monitor::new("m1", Rect::new(1920, 0, 1920, 1080)),
+            ],
+        },
+        now(),
+    );
+    let actions = server.handle(Event::PointerBy { dx: 100, dy: 0 }, now());
+    let on = server
+        .layout()
+        .locate(server.cursor())
+        .expect("on a screen");
+    assert_eq!((on.device, on.monitor.as_str()), (client, "m1"));
+    assert!(on.local.x >= 1920, "not in m1's own coordinates: {on:?}");
+    assert_eq!(
+        sent_to(&actions, client),
+        vec![ServerControl::MoveTo {
+            x: on.local.x,
+            y: on.local.y
+        }]
+    );
+}
+
+#[test]
 fn a_machine_arriving_is_told_to_let_go_of_everything() {
     // It may have been holding keys when its last session ended.
     let (mut server, _, _) = two_machines(Settings::default());

@@ -18,7 +18,7 @@ pub mod exchange;
 mod server;
 pub mod transfer;
 
-pub use client::{Client, ClientAction, LOOK_FOR_HOLD};
+pub use client::{Client, ClientAction, DISPLAYS_SETTLE, LOOK_FOR_HOLD};
 pub use exchange::Exchange;
 pub use server::{
     Action, ClientHealth, Event, LocalAction, Placement, PointerMode, Server, Settings,

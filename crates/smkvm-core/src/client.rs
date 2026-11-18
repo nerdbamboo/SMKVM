@@ -7,7 +7,7 @@
 
 use std::time::{Duration, Instant};
 
-use smkvm_input::{Inject, InputError, Tracked};
+use smkvm_input::{Inject, InputError, Monitors, Tracked};
 use smkvm_layout::{Monitor, Point};
 use smkvm_proto::{ClientControl, ServerControl, SuspendReason};
 
@@ -17,6 +17,19 @@ use smkvm_proto::{ClientControl, ServerControl, SuspendReason};
 /// screen, for as long as nobody has looked; a twentieth of a second of that
 /// goes unnoticed, and the look itself costs a few system calls.
 pub const LOOK_FOR_HOLD: Duration = Duration::from_millis(50);
+
+/// How long a change to this machine's displays must hold still before the
+/// server is told of it.
+///
+/// Rearranging displays takes several steps: a screen is added, the system
+/// puts it somewhere of its own choosing, a second follows, and whatever
+/// added them moves them where they belong, each a fraction of a second after
+/// the last. A step on the way is not where the screens end up, and the
+/// server keeps a screen's place on the desk when only its position here
+/// changes, so being told of one could leave a screen where it stood for a
+/// moment. Two seconds is longer than those steps are apart, and a screen
+/// that has only just appeared is seldom reached for sooner.
+pub const DISPLAYS_SETTLE: Duration = Duration::from_secs(2);
 
 /// What the client should send back.
 #[derive(Debug, Clone, PartialEq)]
@@ -38,6 +51,27 @@ pub struct Client<I: Inject> {
     /// pointer, and when that was last looked at.
     held: bool,
     hold_looked: Option<Instant>,
+    /// What the server has been told of this machine's displays, and what
+    /// they have been seen to be since.
+    displays: Displays,
+}
+
+/// This machine's displays as the server knows them, and as they stand.
+#[derive(Debug, Default)]
+struct Displays {
+    /// As last reported; `None` until the first report.
+    told: Option<Vec<Monitor>>,
+    /// A different arrangement seen since, and when it was first seen as it
+    /// stands.
+    seen: Option<(Vec<Monitor>, Instant)>,
+    /// The last look could not read them, so that a failure is said once
+    /// rather than twice a second.
+    unreadable: bool,
+}
+
+/// The same displays, in whatever order the system happened to list them.
+fn same(a: &[Monitor], b: &[Monitor]) -> bool {
+    a.len() == b.len() && a.iter().all(|m| b.contains(m))
 }
 
 impl<I: Inject> Client<I> {
@@ -49,6 +83,7 @@ impl<I: Inject> Client<I> {
             refused: None,
             held: false,
             hold_looked: None,
+            displays: Displays::default(),
         }
     }
 
@@ -117,8 +152,11 @@ impl<I: Inject> Client<I> {
         vec![ClientAction::Send(ClientControl::PointerHeld { held, at })]
     }
 
-    /// Tell the server what displays this machine has.
-    pub fn report_monitors(&self, monitors: Vec<Monitor>) -> ClientAction {
+    /// Tell the server what displays this machine has, and remember having
+    /// told it: [`Client::look_at_displays`] reports a change from this.
+    pub fn report_monitors(&mut self, monitors: Vec<Monitor>) -> ClientAction {
+        self.displays.told = Some(monitors.clone());
+        self.displays.seen = None;
         ClientAction::Send(ClientControl::Monitors { monitors })
     }
 
@@ -281,5 +319,71 @@ impl<I: Inject> Client<I> {
     /// Should input actually be put on this screen right now?
     fn deliverable(&self) -> bool {
         self.active && self.suspended.is_none()
+    }
+}
+
+impl<I: Inject + Monitors> Client<I> {
+    /// Look at this machine's displays, and tell the server once they differ
+    /// from what it was last told and have held still for
+    /// [`DISPLAYS_SETTLE`].
+    ///
+    /// The server places screens only from what it is told, and it used to be
+    /// told once, on connecting. A screen added afterwards -- a virtual one,
+    /// a projector, a monitor plugged in -- was never reached, the cursor
+    /// going no further than the screens there had been at the start, and one
+    /// taken away went on being sent the cursor. Added, taken away, moved and
+    /// resized are all changes; the order the system lists them in is not,
+    /// and a change undone before it settled is no change at all.
+    pub fn look_at_displays(&mut self, now: Instant) -> Vec<ClientAction> {
+        // Until the first report there is nothing to correct; making it is
+        // the session's job.
+        let Some(told) = &self.displays.told else {
+            return Vec::new();
+        };
+        let current = match self.input.inner_mut().monitors() {
+            Ok(current) => {
+                self.displays.unreadable = false;
+                current
+            }
+            // Not the same as having none: telling the server there are no
+            // screens here would take the cursor away for nothing.
+            Err(e) => {
+                if !self.displays.unreadable {
+                    tracing::warn!(
+                        "this machine's displays could not be read, so a change to them cannot reach the server: {e}"
+                    );
+                }
+                self.displays.unreadable = true;
+                return Vec::new();
+            }
+        };
+        if same(&current, told) {
+            self.displays.seen = None;
+            return Vec::new();
+        }
+        let since = self
+            .displays
+            .seen
+            .as_ref()
+            .filter(|(seen, _)| same(&current, seen))
+            .map(|&(_, since)| since);
+        let Some(since) = since else {
+            // A change, or a further step of one still under way: the wait
+            // starts again from here.
+            self.displays.seen = Some((current, now));
+            return Vec::new();
+        };
+        if now.saturating_duration_since(since) < DISPLAYS_SETTLE {
+            return Vec::new();
+        }
+        let screens: Vec<(i32, i32, i32, i32)> = current
+            .iter()
+            .map(|m| (m.local.x, m.local.y, m.local.w, m.local.h))
+            .collect();
+        tracing::info!(
+            ?screens,
+            "this machine's displays changed; telling the server"
+        );
+        vec![self.report_monitors(current)]
     }
 }

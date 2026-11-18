@@ -30,6 +30,9 @@ const MISSED_HEARTBEATS: u32 = 3;
 /// only way to know is to look. Twice a second is quick enough that a UAC
 /// prompt hands the cursor back before the person has reached for the mouse
 /// on the other machine, and cheap enough not to matter.
+///
+/// The displays are looked at on the same beat, the cursor here or not, so
+/// that one added or taken away while connected reaches the server.
 const LOOK_FOR_BLOCKAGE: Duration = Duration::from_millis(500);
 
 /// The wait before connecting again after a first failure, and the longest
@@ -143,10 +146,15 @@ async fn session(
     info!(server = %server.name, "connected");
 
     let mut client = Client::new(injector);
-    writer
-        .send(&ClientControl::Monitors { monitors })
-        .await
-        .context("reporting displays")?;
+    let screens: Vec<(i32, i32, i32, i32)> = monitors
+        .iter()
+        .map(|m| (m.local.x, m.local.y, m.local.w, m.local.h))
+        .collect();
+    info!(?screens, "telling the server about this machine's displays");
+    // Through the client, which remembers what was said: a later change is
+    // told from there (`look_at_displays`, below).
+    let ClientAction::Send(report) = client.report_monitors(monitors);
+    writer.send(&report).await.context("reporting displays")?;
     let mut catcher = match platform::drop_catcher() {
         Ok(catcher) => Some(catcher),
         Err(e) => {
@@ -246,8 +254,15 @@ async fn session(
                 Ok(())
             }
             Step::Look => {
+                let mut replies = look_at_blockage(&mut client, None);
+                replies.extend(
+                    client
+                        .look_at_displays(Instant::now())
+                        .into_iter()
+                        .map(|ClientAction::Send(msg)| msg),
+                );
                 let mut outcome = Ok(());
-                for reply in look_at_blockage(&mut client, None) {
+                for reply in replies {
                     if let Err(e) = writer.send(&reply).await {
                         outcome = Err(e.into());
                         break;
