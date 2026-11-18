@@ -92,6 +92,14 @@ Written and tested without hardware since the last run on the real machines
   lines of the log now say which of the two it is, so the limit is readable
   on the day of installation rather than the first time a PowerShell is
   clicked. `platform::report_rank` says it; `privilege::our_level` reads it.
+- **A client tells the server when its displays change.** It used to say
+  once, on connecting, so a screen added later was never reached and one
+  taken away went on being sent the cursor. It now looks twice a second and
+  reports a change once it has held still for two seconds
+  (`DISPLAYS_SETTLE`); its log says `this machine's displays changed;
+  telling the server` with the rectangles, and on connecting what it told.
+  Only the client changed. Where the server puts a screen nobody has placed
+  is the next problem, below.
 
 ## Running on Windows
 
@@ -224,6 +232,25 @@ say what each one was. What remains:
   pid from `status.toml` stops it properly.
 - **Log lines print `DeviceId` as thirty-two decimal bytes.** Hex, or the
   machine's name, would make the clipboard lines readable.
+- **A screen that turns up while connected is placed by a rule that is poor
+  at it.** `Layout::auto_place` repeats the new screen's offset from the
+  first already-placed screen of its machine, in the order the machine lists
+  them. When that spot overlaps anything placed -- the place kept for a
+  screen that is not there now included -- the screen goes to the right of
+  everything, at a height taken from its own machine's arrangement rather
+  than from the screen it sits beside. So a screen added to the left of one
+  whose left is taken lands at the far right of the desk, beside nothing:
+  reachable, if at all, only by jumping a gap from some other screen that
+  happens to line up with it. Also: a screen that only moves on its own
+  machine keeps its old place (a change of size re-places it), and which
+  screen anchors which follows the listing order. Place such screens by
+  hand in the GUI on the server: the place is kept by monitor id and
+  outlives the screen going and coming back -- but while it is gone its
+  place is a wall, and a screen that is sometimes turned upright has one
+  place for both shapes.
+- **The server reads its own displays once, at startup.** Clients now
+  report a change; a change to the server's own screens still needs a
+  restart.
 
 ## Traps that have already cost time
 
