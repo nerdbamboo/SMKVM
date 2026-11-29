@@ -128,8 +128,15 @@ impl Status {
 
     /// Was this written recently enough to describe the present?
     pub fn is_current(&self) -> bool {
-        let age = now().saturating_sub(self.updated);
-        age <= Self::FRESH_FOR.as_secs()
+        // A report from the future was written by a clock that has since gone
+        // back -- as one does when it comes up hours wrong at logon and is put
+        // right later. It says nothing about now, and reading its age as zero
+        // would make it look fresher than anything.
+        let now = now();
+        if self.updated > now + Self::FRESH_FOR.as_secs() {
+            return false;
+        }
+        now.saturating_sub(self.updated) <= Self::FRESH_FOR.as_secs()
     }
 
     /// How long ago it was written.
@@ -230,6 +237,19 @@ mod tests {
             read.machine("over-there").unwrap().monitor[0].rect(),
             Rect::new(1920, 0, 2560, 1440)
         );
+    }
+
+    #[test]
+    fn a_report_dated_in_the_future_is_not_believed() {
+        // What a machine whose clock comes up hours behind at logon reads: the
+        // report the last daemon wrote before the restart, from "later today".
+        // Taken as written a moment ago, it made the new daemon refuse to start
+        // until the clock was put right -- an unrelated process had been given
+        // the old one's id, so that check passed too.
+        let mut status = Status::new(Role::Server, "this-one", Vec::new());
+        status.updated = now() + 9 * 3600;
+        assert!(!status.is_current());
+        assert!(Status::new(Role::Server, "this-one", Vec::new()).is_current());
     }
 
     #[test]
