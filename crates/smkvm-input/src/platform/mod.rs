@@ -10,4 +10,7 @@ pub mod loopback;
 pub mod windows;
 
 #[cfg(all(unix, not(target_os = "macos")))]
+pub mod wayland;
+
+#[cfg(all(unix, not(target_os = "macos")))]
 pub mod x11;

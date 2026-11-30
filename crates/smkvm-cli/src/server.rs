@@ -38,6 +38,9 @@ use crate::{hello, platform};
 /// How often the configuration file is looked at and the status refreshed.
 const HOUSEKEEPING: Duration = Duration::from_secs(2);
 
+/// How often to look again for a listening address that was not there at start.
+const ADDRESS_RETRY: Duration = Duration::from_secs(5);
+
 /// How long two status writes are kept apart when things are changing fast.
 const STATUS_SETTLE: Duration = Duration::from_millis(250);
 
@@ -293,17 +296,36 @@ pub async fn run(
         anyhow::bail!("network.listen names no address to listen on");
     }
     for addr in &addrs {
-        let listener = TcpListener::bind(addr)
+        let name = daemon.config.identity.name.clone();
+        match bind_or_wait(addr)
             .await
-            .with_context(|| format!("listening on {addr}"))?;
-        info!(%addr, "waiting for machines");
-        tokio::spawn(accept_loop(
-            listener,
-            identity.clone(),
-            trust.clone(),
-            daemon.config.identity.name.clone(),
-            arrivals_tx.clone(),
-        ));
+            .with_context(|| format!("listening on {addr}"))?
+        {
+            Some(listener) => {
+                info!(%addr, "waiting for machines");
+                tokio::spawn(accept_loop(
+                    listener,
+                    identity.clone(),
+                    trust.clone(),
+                    name,
+                    arrivals_tx.clone(),
+                ));
+            }
+            None => {
+                warn!(
+                    %addr,
+                    "that address is not on this machine yet -- its network is not up; \
+                     listening there as soon as it is"
+                );
+                tokio::spawn(listen_when_present(
+                    addr.clone(),
+                    identity.clone(),
+                    trust.clone(),
+                    name,
+                    arrivals_tx.clone(),
+                ));
+            }
+        }
     }
     daemon.write_status();
 
@@ -617,6 +639,9 @@ impl Daemon {
                 info!(machine = %name.unwrap_or_default(), "machine can take input again");
                 self.handle(Event::ClientResumed { device })
             }
+            ClientControl::PointerHeld { held, at } => {
+                self.handle(Event::ClientPointerHeld { device, held, at })
+            }
             // A drag notice names no machine; the one with the cursor is the
             // one it is for, and only the server knows which that is.
             ClientControl::Bulk(Bulk::Dragging { seq }) => self.dragging(seq),
@@ -794,6 +819,46 @@ fn bind_addresses(config: &Config) -> Vec<String> {
         .collect()
 }
 
+/// Listen on `addr`, or say that it is not on this machine yet.
+///
+/// An address that belongs to no interface here is usually one whose network
+/// has not come up: a VPN's, at logon, comes up a little after the desktop
+/// that starts this. That is a reason to wait for it, not to give up on every
+/// other address with it. Anything else -- the port in use, most often -- is
+/// a real fault, and goes back to the caller.
+async fn bind_or_wait(addr: &str) -> std::io::Result<Option<TcpListener>> {
+    match TcpListener::bind(addr).await {
+        Ok(listener) => Ok(Some(listener)),
+        Err(e) if e.kind() == std::io::ErrorKind::AddrNotAvailable => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
+/// Keep trying an address that was not here at start, and serve it once it is.
+async fn listen_when_present(
+    addr: String,
+    identity: Arc<Identity>,
+    trust: Arc<Trust>,
+    name: String,
+    arrivals: Sender<Arrival>,
+) {
+    loop {
+        tokio::time::sleep(ADDRESS_RETRY).await;
+        match bind_or_wait(&addr).await {
+            Ok(Some(listener)) => {
+                info!(%addr, "the address has appeared; waiting for machines there too");
+                accept_loop(listener, identity, trust, name, arrivals).await;
+                return;
+            }
+            Ok(None) => {}
+            Err(e) => {
+                warn!(%addr, "the address has appeared but cannot be listened on: {e}");
+                return;
+            }
+        }
+    }
+}
+
 async fn accept_loop(
     listener: TcpListener,
     identity: Arc<Identity>,
@@ -931,6 +996,14 @@ mod tests {
             data: vec![1, 2, 3],
             last: true,
         })
+    }
+
+    #[tokio::test]
+    async fn an_address_that_is_not_here_yet_is_waited_for_rather_than_fatal() {
+        // 192.0.2.1 belongs to no machine (TEST-NET-1), which is what a VPN's
+        // address looks like before the VPN has come up at logon.
+        assert!(matches!(bind_or_wait("192.0.2.1:0").await, Ok(None)));
+        assert!(matches!(bind_or_wait("127.0.0.1:0").await, Ok(Some(_))));
     }
 
     #[test]

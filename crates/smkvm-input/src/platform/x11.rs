@@ -82,6 +82,24 @@ impl X11Input {
             ));
         }
 
+        // Under a Wayland session `$DISPLAY` is Xwayland, which takes XTEST
+        // and reports its own outputs, but whose pointer is not the one on
+        // the screen: the cursor arrives and moves nothing. A Wayland session
+        // is driven through the desktop portal instead (`super::wayland`);
+        // arriving here means the environment did not say it was one.
+        if conn
+            .extension_information("XWAYLAND")
+            .map_err(display_err)?
+            .is_some()
+        {
+            return Err(InputError::Display(
+                "the display is Xwayland, where injected input goes nowhere; \
+                 start smkvm from inside the Wayland session (with WAYLAND_DISPLAY \
+                 set) so it goes through the desktop portal"
+                    .into(),
+            ));
+        }
+
         // Hiding the pointer needs XFixes. Without it the pointer simply
         // stays where it was, which is worse than hiding it but better than
         // refusing to run.

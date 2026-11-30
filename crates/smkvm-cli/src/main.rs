@@ -205,6 +205,10 @@ enum ServiceAction {
 }
 
 fn main() -> Result<()> {
+    // First, before anything asks Windows about displays or the pointer: the
+    // answers depend on it.
+    #[cfg(windows)]
+    smkvm_input::platform::windows::declare_dpi_aware();
     let cli = Cli::parse();
     // Before the log is opened, because the log is a path like any other
     // and `start_logging` resolves it. Done inside `serve()` -- several
@@ -368,7 +372,14 @@ fn choose_filter(from_env: Option<&str>, from_file: Option<&str>, verbose: bool)
             return said.to_string();
         }
     }
-    if verbose { "debug" } else { "info" }.to_string()
+    // zbus, under the Wayland portal, warns about its own property cache on
+    // every request; none of it is ours to act on.
+    if verbose {
+        "debug,zbus=warn"
+    } else {
+        "info,zbus=error"
+    }
+    .to_string()
 }
 
 /// Make a thread that dies say so.
@@ -1097,9 +1108,9 @@ mod filter_tests {
         // An empty or whitespace file is somebody having made the file
         // and not yet written the level, which must not turn logging
         // off or produce a filter that matches nothing.
-        assert_eq!(choose_filter(None, Some(""), false), "info");
-        assert_eq!(choose_filter(None, Some("  \n"), true), "debug");
-        assert_eq!(choose_filter(None, None, false), "info");
+        assert_eq!(choose_filter(None, Some(""), false), "info,zbus=error");
+        assert_eq!(choose_filter(None, Some("  \n"), true), "debug,zbus=warn");
+        assert_eq!(choose_filter(None, None, false), "info,zbus=error");
     }
 
     #[test]

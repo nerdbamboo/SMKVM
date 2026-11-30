@@ -384,11 +384,16 @@ impl Sharing {
             );
             return Vec::new();
         }
+        // The person carried this here, so it is theirs however late its
+        // offer came: one already left alone is taken now, and one still on
+        // its way will be let in.
+        let outputs = self.exchange.handle(Input::Carried(seq), now);
+        let mut sends = self.apply(outputs);
         if self.exchange.held_offer() != Some(seq) {
             // The notice can only follow the offer on the link, but the
             // server passes each on separately; the offer is moments away.
             self.pending_drop = Some(seq);
-            return Vec::new();
+            return sends;
         }
         self.pending_drop = None;
         let ticket = self.next_ticket;
@@ -406,7 +411,8 @@ impl Sharing {
             },
             now,
         );
-        self.apply(outputs)
+        sends.extend(self.apply(outputs));
+        sends
     }
 
     /// Files that have just landed from a drop, once.
@@ -514,6 +520,14 @@ impl Sharing {
             }
         }
         sends
+    }
+
+    /// The cursor came here, or left: see [`Input::CursorHere`].
+    pub fn cursor_here(&mut self, here: bool, now: Instant) {
+        let outputs = self.exchange.handle(Input::CursorHere(here), now);
+        // It changes only what is taken from now on; nothing is ever sent.
+        let sends = self.apply(outputs);
+        debug_assert!(sends.is_empty());
     }
 
     pub fn peer_up(&mut self, peer: DeviceId, now: Instant) -> Vec<(DeviceId, Bulk)> {
@@ -625,6 +639,12 @@ impl Sharing {
                     }
                 }
                 Output::ReadLocal { seq, format } => self.read_local(seq, format),
+                Output::Ignored { seq } => info!(
+                    device = %seq.device.short(),
+                    "a copy announced by another machine was left alone: the cursor had \
+                     been here since before it arrived, so it is not taken to be the \
+                     person's"
+                ),
                 Output::Deliver { ticket, result } if self.drop_tickets.remove(&ticket) => {
                     match result {
                         Ok(bytes) => match smkvm_proto::decode::<FileOffer>(&bytes) {

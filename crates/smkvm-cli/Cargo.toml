@@ -29,6 +29,10 @@ tokio = { version = "1", features = ["full"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 
+[dev-dependencies]
+# A paused clock, so timing in the session loop is tested without waiting.
+tokio = { version = "1", features = ["full", "test-util"] }
+
 # Asking whether the process named in a stale status report still exists, and
 # -- for `--system` -- being a service: the service control manager, the
 # interactive session's token, a process started on a named desktop, and the

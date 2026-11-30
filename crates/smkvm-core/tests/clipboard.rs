@@ -38,6 +38,8 @@ struct Local {
     released: u32,
     reads: Vec<(ClipSeq, ClipFormat)>,
     delivered: Vec<(u64, Result<Vec<u8>, ClipError>)>,
+    /// Offers from elsewhere it left alone.
+    ignored: Vec<ClipSeq>,
 }
 
 /// A server and two clients, with every message between them delivered in
@@ -77,6 +79,13 @@ impl Desk {
     }
 
     fn feed(&mut self, who: u8, input: Input) {
+        self.feed_quietly(who, input);
+        self.settle();
+    }
+
+    /// Like `feed`, but what it sends is left on the wire, so whatever the
+    /// other machines send before the next `settle` crosses it.
+    fn feed_quietly(&mut self, who: u8, input: Input) {
         let now = self.now;
         let (id, exchange, local) = self
             .machines
@@ -91,9 +100,9 @@ impl Desk {
                 Output::ReleaseLocally => local.released += 1,
                 Output::ReadLocal { seq, format } => local.reads.push((seq, format)),
                 Output::Deliver { ticket, result } => local.delivered.push((ticket, result)),
+                Output::Ignored { seq } => local.ignored.push(seq),
             }
         }
-        self.settle();
     }
 
     /// Deliver everything in flight, and answer every local read, until the
@@ -116,6 +125,7 @@ impl Desk {
                         Output::Deliver { ticket, result } => {
                             local.delivered.push((ticket, result))
                         }
+                        Output::Ignored { seq } => local.ignored.push(seq),
                     }
                 }
                 continue;
@@ -154,6 +164,7 @@ impl Desk {
                     Output::ReleaseLocally => local.released += 1,
                     Output::ReadLocal { seq, format } => local.reads.push((seq, format)),
                     Output::Deliver { ticket, result } => local.delivered.push((ticket, result)),
+                    Output::Ignored { seq } => local.ignored.push(seq),
                 }
             }
         }
@@ -188,13 +199,18 @@ impl Desk {
 
     /// `who` copies `contents`.
     fn copy(&mut self, who: u8, contents: Vec<(ClipFormat, Vec<u8>)>) {
+        // The copy happened after any offer that was placed earlier.
+        self.copy_after(who, Duration::from_secs(2), contents);
+    }
+
+    /// `who` copies `contents`, `after` from now.
+    fn copy_after(&mut self, who: u8, after: Duration, contents: Vec<(ClipFormat, Vec<u8>)>) {
         self.contents.retain(|(d, _, _)| *d != dev(who));
         let formats: Vec<ClipFormat> = contents.iter().map(|(f, _)| f.clone()).collect();
         for (format, bytes) in contents {
             self.contents.push((dev(who), format, bytes));
         }
-        // The copy happened after any offer that was placed earlier.
-        self.now += Duration::from_secs(2);
+        self.now += after;
         self.feed(who, Input::LocalChanged(formats));
     }
 
@@ -429,6 +445,200 @@ fn a_real_copy_a_little_later_is_taken_as_one() {
     desk.copy(B, vec![(ClipFormat::Text, b"other".to_vec())]);
     assert!(desk.exchange(B).local_offer().is_some());
     assert_eq!(desk.paste(A, ClipFormat::Text), Ok(b"other".to_vec()));
+}
+
+#[test]
+fn a_copy_announced_elsewhere_while_the_person_is_here_is_left_alone() {
+    // A machine nobody was using once announced its own clipboard as a copy
+    // a few hundred times a day. Each time, what had just been copied on the
+    // machine the person was at was replaced with something nobody could
+    // paste, and a paste there stalled and came back empty.
+    let mut desk = Desk::new();
+    desk.feed(A, Input::CursorHere(true));
+    desk.copy(A, vec![(ClipFormat::Text, b"mine".to_vec())]);
+    let mine = desk.exchange(A).local_offer().expect("A offers its copy");
+    assert_eq!(
+        desk.held(B),
+        mine,
+        "a copy made where the person is still goes everywhere"
+    );
+
+    desk.copy_after(
+        B,
+        Duration::from_secs(10),
+        vec![(ClipFormat::Text, b"not the person's".to_vec())],
+    );
+    let theirs = desk.exchange(B).local_offer().expect("B announced it");
+
+    assert_eq!(
+        desk.exchange(A).local_offer(),
+        Some(mine),
+        "A still offers what was copied there"
+    );
+    assert!(
+        desk.local(A).offered.is_empty(),
+        "A's clipboard was not taken"
+    );
+    assert_eq!(
+        desk.local(A).ignored,
+        vec![theirs],
+        "and A says what it left"
+    );
+}
+
+#[test]
+fn a_copy_made_just_before_the_cursor_crossed_is_still_taken() {
+    // The offer is sent when the copy is noticed, which can be a moment after
+    // the person copied and moved on: the cursor gets here first.
+    let mut desk = Desk::new();
+    desk.feed(A, Input::CursorHere(true));
+    desk.copy_after(
+        B,
+        Duration::from_millis(500),
+        vec![(ClipFormat::Text, b"copied on the way".to_vec())],
+    );
+    assert!(desk.local(A).ignored.is_empty());
+    assert_eq!(
+        desk.paste(A, ClipFormat::Text),
+        Ok(b"copied on the way".to_vec())
+    );
+}
+
+#[test]
+fn once_the_cursor_has_left_a_copy_elsewhere_is_taken_again() {
+    let mut desk = Desk::new();
+    desk.feed(A, Input::CursorHere(true));
+    desk.copy_after(
+        B,
+        Duration::from_secs(10),
+        vec![(ClipFormat::Text, b"while A had the cursor".to_vec())],
+    );
+    assert_eq!(desk.local(A).ignored.len(), 1);
+
+    desk.feed(A, Input::CursorHere(false));
+    desk.copy_after(
+        B,
+        Duration::from_secs(10),
+        vec![(ClipFormat::Text, b"after it left".to_vec())],
+    );
+    assert_eq!(desk.held(A).device, dev(B));
+    assert_eq!(
+        desk.paste(A, ClipFormat::Text),
+        Ok(b"after it left".to_vec())
+    );
+}
+
+#[test]
+fn being_told_again_that_the_cursor_is_here_does_not_restart_the_grace() {
+    let mut desk = Desk::new();
+    desk.feed(A, Input::CursorHere(true));
+    desk.now += Duration::from_secs(10);
+    desk.feed(A, Input::CursorHere(true));
+    desk.copy_after(
+        B,
+        Duration::from_millis(500),
+        vec![(ClipFormat::Text, b"not the person's".to_vec())],
+    );
+    assert_eq!(
+        desk.local(A).ignored.len(),
+        1,
+        "the person has been here for ten seconds"
+    );
+}
+
+#[test]
+fn an_offer_already_held_here_is_not_left_alone_when_it_comes_again() {
+    // A machine coming back tells the hub what it is offering, and the hub
+    // passes that on: to a machine already holding it, nothing is new.
+    let mut desk = Desk::new();
+    desk.copy(B, vec![(ClipFormat::Text, b"from b".to_vec())]);
+    let theirs = desk.held(A);
+    desk.feed(A, Input::CursorHere(true));
+    desk.now += Duration::from_secs(10);
+    desk.feed(SERVER, Input::PeerGone(dev(B)));
+    desk.feed(B, Input::PeerGone(dev(SERVER)));
+    desk.feed(SERVER, Input::PeerUp(dev(B)));
+    desk.feed(B, Input::PeerUp(dev(SERVER)));
+
+    assert!(desk.local(A).ignored.is_empty(), "nothing new arrived");
+    assert_eq!(desk.held(A), theirs);
+    assert_eq!(desk.paste(A, ClipFormat::Text), Ok(b"from b".to_vec()));
+}
+
+#[test]
+fn a_copy_left_alone_stays_alone_when_the_link_comes_back() {
+    // A machine that left an offer alone keeps a copy of its own that the hub
+    // has moved on from. When the link comes back each tells the other what
+    // it holds, and the messages cross. Taking the hub's offer then, while
+    // the hub takes this machine's, left each holding what the other had
+    // forgotten, and every paste refused as stale.
+    let mut desk = Desk::new();
+    desk.feed(A, Input::CursorHere(true));
+    desk.copy(A, vec![(ClipFormat::Text, b"mine".to_vec())]);
+    let mine = desk.exchange(A).local_offer().expect("A offers its copy");
+    desk.copy_after(
+        B,
+        Duration::from_secs(10),
+        vec![(ClipFormat::Text, b"not the person's".to_vec())],
+    );
+    assert_eq!(desk.held(SERVER).device, dev(B), "the hub moved on");
+
+    desk.feed(A, Input::CursorHere(false));
+    desk.feed(SERVER, Input::PeerGone(dev(A)));
+    desk.feed(A, Input::PeerGone(dev(SERVER)));
+    desk.feed_quietly(SERVER, Input::PeerUp(dev(A)));
+    desk.feed_quietly(A, Input::PeerUp(dev(SERVER)));
+    desk.settle();
+
+    assert_eq!(
+        desk.exchange(A).local_offer(),
+        Some(mine),
+        "A kept its copy"
+    );
+    assert_eq!(desk.held(SERVER), mine, "and the hub took it back");
+    assert_eq!(desk.paste(SERVER, ClipFormat::Text), Ok(b"mine".to_vec()));
+    assert_eq!(desk.paste(B, ClipFormat::Text), Ok(b"mine".to_vec()));
+}
+
+#[test]
+fn files_carried_here_are_taken_though_their_offer_came_late() {
+    // A drag is announced once it has been caught, which is after the cursor
+    // has left the machine it began on -- for a large folder, longer after
+    // than the grace. The drag notice says the person carried it here.
+    let mut desk = Desk::new();
+    desk.feed(A, Input::CursorHere(true));
+    desk.copy_after(
+        B,
+        Duration::from_secs(3),
+        vec![(ClipFormat::Uris, b"manifest".to_vec())],
+    );
+    let seq = desk.exchange(B).local_offer().expect("B offers the files");
+    assert_eq!(desk.local(A).ignored, vec![seq]);
+
+    desk.feed(A, Input::Carried(seq));
+    assert_eq!(desk.held(A), seq);
+    assert_eq!(desk.paste(A, ClipFormat::Uris), Ok(b"manifest".to_vec()));
+}
+
+#[test]
+fn a_drag_notice_ahead_of_its_offer_lets_the_offer_in() {
+    let mut desk = Desk::new();
+    desk.feed(A, Input::CursorHere(true));
+    let seq = ClipSeq {
+        device: dev(B),
+        counter: 1,
+    };
+    desk.now += Duration::from_secs(3);
+    desk.feed(A, Input::Carried(seq));
+    desk.copy_after(
+        B,
+        Duration::from_millis(100),
+        vec![(ClipFormat::Uris, b"manifest".to_vec())],
+    );
+
+    assert_eq!(desk.exchange(B).local_offer(), Some(seq));
+    assert!(desk.local(A).ignored.is_empty());
+    assert_eq!(desk.held(A), seq);
 }
 
 #[test]

@@ -31,6 +31,12 @@ pub fn injector() -> Result<Box<dyn InjectAndReport>> {
     }
     #[cfg(all(unix, not(target_os = "macos")))]
     {
+        use smkvm_input::platform::wayland;
+        if wayland::is_wayland_session() {
+            let input = wayland::WaylandInput::open(smkvm_config::paths::portal_token_file())
+                .context("asking the Wayland desktop for the keyboard and pointer")?;
+            return Ok(Box::new(input));
+        }
         let x11 = smkvm_input::platform::x11::X11Input::open()
             .context("opening the display to inject input")?;
         Ok(Box::new(x11))

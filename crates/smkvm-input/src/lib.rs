@@ -14,7 +14,9 @@
 // other module is held to the same rule this crate started with.
 #![deny(unsafe_code)]
 
+pub mod hold;
 pub mod keymap;
+pub mod output;
 pub mod platform;
 
 use std::collections::BTreeSet;
@@ -76,6 +78,35 @@ pub trait Inject {
     /// this does nothing the pointer stays wherever hiding left it, for good.
     fn show_cursor(&mut self) -> Result<()> {
         Ok(())
+    }
+
+    /// Why nothing can be injected any more, once that is so: the connection
+    /// injection goes through has ended and will not come back by itself.
+    /// One refused injection is not this. The default never loses anything.
+    fn lost(&self) -> Option<String> {
+        None
+    }
+
+    /// Move the pointer by the mouse's own counts rather than to a position,
+    /// as a mouse plugged in here would. Used while [`Inject::pointer_held`]
+    /// says an application has hold of the pointer: a game that reads the
+    /// mouse's motion sees nothing useful in a pointer that is placed.
+    fn move_by(&mut self, dx: i32, dy: i32) -> Result<()> {
+        let _ = (dx, dy);
+        Err(InputError::Unsupported("relative pointer motion"))
+    }
+
+    /// Whether an application in front has taken hold of the pointer -- hidden
+    /// it while filling the screen, or confined it -- the way a game does.
+    /// The default never sees one.
+    fn pointer_held(&mut self) -> bool {
+        false
+    }
+
+    /// Where the pointer is, in this machine's own coordinates, if the
+    /// backend can say.
+    fn pointer_position(&mut self) -> Option<(i32, i32)> {
+        None
     }
 }
 
@@ -148,6 +179,18 @@ impl<T: Inject + ?Sized> Inject for Box<T> {
     fn show_cursor(&mut self) -> Result<()> {
         (**self).show_cursor()
     }
+    fn lost(&self) -> Option<String> {
+        (**self).lost()
+    }
+    fn move_by(&mut self, dx: i32, dy: i32) -> Result<()> {
+        (**self).move_by(dx, dy)
+    }
+    fn pointer_held(&mut self) -> bool {
+        (**self).pointer_held()
+    }
+    fn pointer_position(&mut self) -> Option<(i32, i32)> {
+        (**self).pointer_position()
+    }
 }
 
 impl<T: Monitors + ?Sized> Monitors for Box<T> {
@@ -179,6 +222,10 @@ impl<I: Inject> Tracked<I> {
 
     pub fn move_to(&mut self, x: i32, y: i32) -> Result<()> {
         self.inner.move_to(x, y)
+    }
+
+    pub fn move_by(&mut self, dx: i32, dy: i32) -> Result<()> {
+        self.inner.move_by(dx, dy)
     }
 
     pub fn wheel(&mut self, scroll: Scroll) -> Result<()> {
