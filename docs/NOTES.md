@@ -241,6 +241,22 @@ say what each one was. What remains:
   pid from `status.toml` stops it properly.
 - **Log lines print `DeviceId` as thirty-two decimal bytes.** Hex, or the
   machine's name, would make the clipboard lines readable.
+- **A second program sharing the same clipboards makes a loop with this
+  one.** Found with a remote-desktop session from a Windows laptop to the
+  Linux box, the tool's own clipboard sharing on. This program put the Linux
+  copy on the laptop; the tool on the laptop read it and sent it back; the
+  tool on Linux took the X11 CLIPBOARD again -- same text, new timestamp,
+  its own window -- and the watcher reported that as a copy, which went out
+  under a new sequence and came round again, four to six times a second for
+  hours. Every paste then asked for a copy already replaced and got nothing.
+  Owner checks cannot see it, because the owner really is somebody else
+  each time. What would stop it here is treating a change whose contents
+  match what this machine already holds -- the copy it announced or the one
+  it took -- as no change; that needs the contents read on every notice.
+  Until then, turn off clipboard sharing in one of the two, on the machines
+  both of them reach. To find the other sharer on Linux: the CLIPBOARD
+  owner's XFixes notices arrive a few hundred milliseconds apart from one
+  window, and XRes turns that window into a pid.
 - **Screens nobody placed follow a fixed one only on a machine that has
   one.** A screen placed by hand or by the configuration is fixed; the rest
   are placed by `Layout::auto_place`. On a machine with a fixed screen here,
