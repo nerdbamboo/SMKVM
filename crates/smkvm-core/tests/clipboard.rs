@@ -54,6 +54,8 @@ struct Desk {
     wire: VecDeque<(DeviceId, DeviceId, Bulk)>,
     /// What each machine's clipboard would hand over when read.
     contents: Vec<(DeviceId, ClipFormat, Vec<u8>)>,
+    /// Machines whose clipboard cannot be read just now, and how it fails.
+    failing: Vec<(DeviceId, ClipError)>,
     now: Instant,
 }
 
@@ -72,6 +74,7 @@ impl Desk {
                 .collect(),
             wire: VecDeque::new(),
             contents: Vec::new(),
+            failing: Vec::new(),
             now: Instant::now(),
         };
         // The clients connect to the server and the server sees them arrive.
@@ -146,12 +149,15 @@ impl Desk {
             let Some((who, (seq, format))) = pending else {
                 return;
             };
-            let result = self
-                .contents
-                .iter()
-                .find(|(d, f, _)| *d == who && *f == format)
-                .map(|(_, _, bytes)| bytes.clone())
-                .ok_or(ClipError::OwnerRefused);
+            let result = match self.failing.iter().find(|(d, _)| *d == who) {
+                Some((_, why)) => Err(why.clone()),
+                None => self
+                    .contents
+                    .iter()
+                    .find(|(d, f, _)| *d == who && *f == format)
+                    .map(|(_, _, bytes)| bytes.clone())
+                    .ok_or(ClipError::OwnerRefused),
+            };
             let now = self.now;
             let (_, exchange, local) = self
                 .machines
@@ -1219,13 +1225,15 @@ fn only_the_forms_that_arrived_are_kept_and_the_rest_fail_at_once() {
     let seq = desk.held(B);
     assert_eq!(desk.paste(B, ClipFormat::Text), Ok(b"hello".to_vec()));
 
+    let offers = desk.local(B).offered.len();
     desk.feed(B, Input::PeerGone(dev(SERVER)));
 
     assert_eq!(
-        desk.local(B).offered.last(),
-        Some(&(seq, vec![ClipFormat::Text])),
-        "offered again with only what is here"
+        desk.local(B).offered.len(),
+        offers,
+        "the clipboard is not taken again: that would empty what is kept"
     );
+    assert_eq!(desk.held(B), seq);
     assert_eq!(desk.paste(B, ClipFormat::Text), Ok(b"hello".to_vec()));
     assert_eq!(
         desk.paste(B, ClipFormat::Html),
@@ -1258,4 +1266,75 @@ fn a_copy_made_after_its_machine_restarted_is_not_mistaken_for_the_one_before() 
 
     assert_eq!(desk.paste(B, ClipFormat::Text), Ok(b"after".to_vec()));
     assert_eq!(desk.paste(SERVER, ClipFormat::Text), Ok(b"after".to_vec()));
+}
+
+#[test]
+fn a_copy_that_is_busy_rather_than_empty_is_still_announced() {
+    // The clipboard held open by somebody else, or an owner slow to answer:
+    // a real copy that could not be looked at just now.
+    let mut desk = Desk::new();
+    desk.contents
+        .push((dev(A), ClipFormat::Text, b"slow".to_vec()));
+    desk.failing.push((dev(A), ClipError::Cancelled));
+    desk.now += Duration::from_secs(2);
+    desk.feed(A, Input::LocalChanged(vec![ClipFormat::Text]));
+
+    let seq = desk
+        .exchange(A)
+        .local_offer()
+        .expect("announced, without a hash");
+    assert_eq!(desk.local(A).unreadable, 0);
+    desk.failing.clear();
+    assert_eq!(desk.held(B), seq);
+    assert_eq!(desk.paste(B, ClipFormat::Text), Ok(b"slow".to_vec()));
+}
+
+#[test]
+fn the_same_text_with_other_line_endings_is_the_same_copy() {
+    // Another program carrying clipboards between Windows and Linux turns
+    // one's line endings into the other's on the way.
+    let mut desk = Desk::new();
+    desk.copy(A, vec![(ClipFormat::Text, b"one\ntwo\n".to_vec())]);
+    let seq = desk.held(B);
+    desk.copy(B, vec![(ClipFormat::Text, b"one\r\ntwo\r\n".to_vec())]);
+    assert_eq!(desk.exchange(B).local_offer(), None);
+    assert_eq!(desk.held(B), seq);
+}
+
+#[test]
+fn a_file_copied_again_after_it_changed_is_a_new_copy_whatever_its_path_says() {
+    // A file manager offers the path as text beside the file list. The same
+    // path copied again after the file was edited is a new copy, so it is
+    // the file list that is compared.
+    fn manifest(bytes: u64) -> Vec<u8> {
+        smkvm_proto::encode_bare(&smkvm_proto::FileOffer {
+            id: smkvm_proto::TransferId {
+                device: dev(A),
+                counter: 1,
+            },
+            files: vec![smkvm_proto::FileEntry {
+                path: "draft.txt".into(),
+                bytes,
+                is_dir: false,
+            }],
+            total_bytes: bytes,
+        })
+        .expect("encodes")
+    }
+    let mut desk = Desk::new();
+    let path = b"/home/someone/draft.txt".to_vec();
+    desk.copy(
+        A,
+        vec![
+            (ClipFormat::Uris, manifest(100)),
+            (ClipFormat::Text, path.clone()),
+        ],
+    );
+    let first = desk.exchange(A).local_offer().expect("announced");
+    desk.copy(
+        A,
+        vec![(ClipFormat::Uris, manifest(140)), (ClipFormat::Text, path)],
+    );
+    let second = desk.exchange(A).local_offer().expect("announced");
+    assert_ne!(first, second, "the edited file is a new copy");
 }

@@ -186,13 +186,15 @@ struct Probe {
 }
 
 /// Which format to read to tell a copy from the same contents again: the
-/// cheapest one that says what was copied.
+/// one that says what was copied. A file list comes first when there is
+/// one: a file manager offers the paths as text beside it, and the same
+/// path copied again after the file was edited is a new copy.
 fn probe_format(formats: &[ClipFormat]) -> Option<ClipFormat> {
     [
+        ClipFormat::Uris,
         ClipFormat::Text,
         ClipFormat::Html,
         ClipFormat::Png,
-        ClipFormat::Uris,
     ]
     .into_iter()
     .find(|f| formats.contains(f))
@@ -218,6 +220,20 @@ fn digest_of(format: &ClipFormat, bytes: &[u8]) -> Digest {
             }
             return hasher.finalize().into();
         }
+    }
+    if matches!(format, ClipFormat::Text | ClipFormat::Html) {
+        // The same text with Windows' line endings or with Linux's: another
+        // program carrying clipboards between the two converts them on the
+        // way, and the loop this hash exists to stop would go on.
+        let mut hasher = blake3::Hasher::new();
+        let mut rest = bytes;
+        while let Some(at) = rest.windows(2).position(|w| w == b"\r\n") {
+            hasher.update(&rest[..at]);
+            hasher.update(b"\n");
+            rest = &rest[at + 2..];
+        }
+        hasher.update(rest);
+        return hasher.finalize().into();
     }
     digest(bytes)
 }
@@ -359,7 +375,7 @@ impl Exchange {
         let mut out = Vec::new();
         match input {
             Input::PeerUp(peer) => self.peer_up(peer, &mut out),
-            Input::PeerGone(peer) => self.peer_gone(peer, now, &mut out),
+            Input::PeerGone(peer) => self.peer_gone(peer, &mut out),
             Input::LocalChanged(formats) => self.local_changed(formats, now, &mut out),
             Input::FromPeer { from, msg } => self.peer_said(from, msg, now, &mut out),
             Input::Wanted {
@@ -445,7 +461,7 @@ impl Exchange {
         }
     }
 
-    fn peer_gone(&mut self, peer: DeviceId, now: Instant, out: &mut Vec<Output>) {
+    fn peer_gone(&mut self, peer: DeviceId, out: &mut Vec<Output>) {
         self.peers.remove(&peer);
         let gone: Vec<(ClipSeq, ClipFormat)> = self
             .fetching
@@ -467,23 +483,18 @@ impl Exchange {
             // empty the clipboard here of a copy that was already in hand,
             // and the person pasted nothing. Only the forms that never
             // arrived go, because nothing can fetch them now.
-            let held = self.remote.as_mut().expect("checked");
-            let arrived: Vec<ClipFormat> = held
+            //
+            // The clipboard is not touched: taking it again with fewer forms
+            // would empty what the platform has already rendered and kept --
+            // on Windows that is what a closing daemon hands over to stay on
+            // the clipboard after it -- and a form that never arrived is
+            // answered at once from here as one that cannot be fetched.
+            let held = self.remote.as_ref().expect("checked");
+            let arrived = held
                 .formats
                 .iter()
-                .filter(|f| self.cache.contains_key(&(held.seq, (*f).clone())))
-                .cloned()
-                .collect();
-            if !arrived.is_empty() {
-                held.hashes.retain(|(f, _)| arrived.contains(f));
-                if arrived.len() < held.formats.len() {
-                    held.formats = arrived.clone();
-                    held.placed = now;
-                    out.push(Output::OfferLocally {
-                        seq: held.seq,
-                        formats: arrived,
-                    });
-                }
+                .any(|f| self.cache.contains_key(&(held.seq, f.clone())));
+            if arrived {
                 return;
             }
             let seq = self.remote.take().map(|h| h.seq);
@@ -591,16 +602,22 @@ impl Exchange {
                     out,
                 );
             }
-            // Not announced. A copy that cannot be read here cannot be
-            // pasted anywhere either, and announcing it replaced every other
-            // machine's good clipboard with nothing: a promise left behind by
-            // a process that has gone answers every read with nothing, and a
-            // restarted daemon took that for a copy. The read has already
-            // been tried twice by the time this arrives.
-            Err(why) => out.push(Output::Unreadable {
-                formats: probe.formats,
-                why,
-            }),
+            // Refused, or nothing there: not announced. A promise left
+            // behind by a process that has gone answers every read with
+            // nothing, and a restarted daemon took that for a copy and
+            // replaced every other machine's good clipboard with it.
+            Err(why @ (ClipError::OwnerRefused | ClipError::Stale)) => {
+                out.push(Output::Unreadable {
+                    formats: probe.formats,
+                    why,
+                })
+            }
+            // Busy, slow, or too big to read in one go: a real copy that
+            // could not be looked at just now. Announced as it always was,
+            // without a hash, and the paste will say what it finds.
+            Err(_) => {
+                self.commit_local(Some(probe.seq), probe.formats, None, out);
+            }
         }
     }
 
