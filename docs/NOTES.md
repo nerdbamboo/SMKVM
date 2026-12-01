@@ -197,25 +197,20 @@ say what each one was. What remains:
   backend: it sees the clipboard only as Xwayland mirrors it, and the drag
   catcher is an X11 window. The portal's own `Clipboard` interface is the way
   forward. Untested on the real machines.
-- **A Windows client on the service build announces copies nobody made.**
-  That build (`smkvm service install --system`, on `origin/main` from late
-  September) fails every paste that has to fetch. Its log has the service
-  hearing the worker's request in the same millisecond the worker gives
-  up, 2.5 s after the paste began -- `a paste waited on the service ...
-  waited_ms=2508`, then `asking the far machine` and `paste N came back with
-  nobody waiting for it` -- so the far machine answers at once and nobody
-  is listening. Each failure promises the formats again, the reader takes
-  that re-promise for a copy made on the desktop, and the machine announces
-  it. On the desk it was found on, that was 899 announcements in ten days,
-  49 of them with the cursor on that machine, and each replaced the other
-  machines' clipboards with something nobody could fetch: a paste stalled
-  and came back empty. Clipboard sharing is off on that machine
-  (`[clipboard] enabled = false`) until both halves are fixed.
-- **The Windows clipboard in this tree takes its own offer for a copy.**
-  `ours` is set on taking the clipboard and cleared by the first notice,
-  but one take produces several, and each later one throws away the offer
-  and its cache. `origin/main` asks `GetClipboardOwner` instead (20aeb60);
-  a server built from this tree still has it.
+- **A paste on a Windows client on the service build takes about half a
+  second longer than elsewhere.** Measured on 2026-12-01 with the far machine
+  answering in under a millisecond: the worker reports waiting 450-470 ms on
+  the service, and its messages to the service arrive in step with that.
+  Pastes work -- the budget is 2.5 s -- but the cause, somewhere on the way
+  from the worker to the service, is not found. The worker's own log lines
+  arrive through the same path and carry the service's time, so finding it
+  needs the worker's own clock. (Before the clipboard work of that day this
+  machine's pastes failed outright and it announced its own promises as
+  copies; clipboard sharing had been off there since 2026-10-12, and is on
+  again.)
+- **At start, a service-mode client says twice that no worker answered with
+  the displays.** The first look happens before the worker is up; the
+  report a moment later is right. Harmless, and noisy at every restart.
 - **A Windows client on the service build still sits on a dead link.**
   `origin/main`'s `client.rs` has the silence check described under the
   traps below, so after the server restarts without closing its links that

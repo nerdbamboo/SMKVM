@@ -37,7 +37,9 @@ past which sharing silently stopped.
   screen and let go on another: either way they land in `~/Downloads/SMKVM`
   there, fetched through the same link, with a limit on how much one transfer
   may pull. On Windows a drop also lands where the pointer is; everywhere, the
-  landed files are on the clipboard, so a paste places them.
+  landed files are on the clipboard, so a paste places them. Files that landed
+  only for a paste are deleted seven days later if nobody has changed them;
+  files landed by a drop are kept.
 - **It says what it is doing.** A status file, a `smkvm status` command and
   the window all show which machines are connected, where their screens are,
   and which one has the cursor. The configuration is picked up when it changes,
