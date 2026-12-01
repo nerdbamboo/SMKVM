@@ -1463,9 +1463,8 @@ fn take_or_try_again(window: HWND, asked_by: &str) {
             });
             if first {
                 tracing::warn!(
-                    "could not put the far machine's copy on the clipboard here ({e}); it is \
-                     held open by something else, or the screen is locked. Trying again every \
-                     {RETAKE_MS} ms until it can be"
+                    "could not put the far machine's copy on the clipboard here ({e}, or the \
+                     screen is locked); trying again every {RETAKE_MS} ms until it can be"
                 );
             }
             // SAFETY: a timer on this thread's own window; setting it again

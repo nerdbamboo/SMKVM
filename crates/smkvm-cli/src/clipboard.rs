@@ -582,8 +582,9 @@ impl Sharing {
             info!("told {offers} machine(s) about the copy");
         } else if announcing && !self.exchange.reading_a_copy() {
             info!(
-                "nothing went out about it: either no other machine is connected, or \
-                 the exchange had nothing to announce"
+                "nothing went out about it: it was the copy just put here from another \
+                 machine coming back, it held nothing this machine shares, or no other \
+                 machine is connected"
             );
         }
         sends
