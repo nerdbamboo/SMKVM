@@ -143,6 +143,22 @@ struct Held {
     placed: Instant,
 }
 
+/// Where this process starts numbering its copies.
+///
+/// Not at zero. A copy that has arrived on another machine outlives the link
+/// it came over, and a machine takes an offer whose number it already holds
+/// as the same copy, contents and all -- so a restarted machine numbering
+/// from zero again had its first new copy pasted elsewhere as the old one,
+/// with nothing said. Microseconds of the wall clock do not repeat across
+/// restarts, even a clock hours wrong at boot: a clash needs the very same
+/// number, not merely a smaller one.
+pub fn first_counter() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_micros() as u64)
+        .unwrap_or(0)
+}
+
 /// BLAKE3 of some contents: what [`ClipEntry::hash`] carries.
 type Digest = [u8; 32];
 
@@ -285,7 +301,7 @@ impl Exchange {
         Exchange {
             me,
             peers: BTreeSet::new(),
-            counter: 0,
+            counter: first_counter(),
             allowed,
             max_bytes,
             enabled: true,
@@ -319,6 +335,14 @@ impl Exchange {
     /// The offer this machine is currently making, if any.
     pub fn local_offer(&self) -> Option<ClipSeq> {
         self.local.as_ref().map(|(seq, _)| *seq)
+    }
+
+    /// The sequence the next copy here will travel under.
+    pub fn next_seq(&self) -> ClipSeq {
+        ClipSeq {
+            device: self.me,
+            counter: self.counter + 1,
+        }
     }
 
     /// Whether a copy noticed here is being read before it is announced.

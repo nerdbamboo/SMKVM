@@ -253,6 +253,21 @@ impl Desk {
         self.settle();
     }
 
+    /// `who`'s daemon stops and starts again: its link to the server goes,
+    /// and comes back with a fresh exchange behind it.
+    fn restart(&mut self, who: u8) {
+        self.feed(SERVER, Input::PeerGone(dev(who)));
+        let slot = self
+            .machines
+            .iter_mut()
+            .find(|(d, _, _)| *d == dev(who))
+            .expect("a known machine");
+        slot.1 = Exchange::new(dev(who), ALL.to_vec(), LIMIT);
+        slot.2 = Local::default();
+        self.feed(SERVER, Input::PeerUp(dev(who)));
+        self.feed(who, Input::PeerUp(dev(SERVER)));
+    }
+
     /// The offer `who` currently holds from elsewhere.
     fn held(&self, who: u8) -> ClipSeq {
         self.exchange(who)
@@ -647,17 +662,10 @@ fn files_carried_here_are_taken_though_their_offer_came_late() {
 fn a_drag_notice_ahead_of_its_offer_lets_the_offer_in() {
     let mut desk = Desk::new();
     desk.feed(A, Input::CursorHere(true));
-    let seq = ClipSeq {
-        device: dev(B),
-        counter: 1,
-    };
+    let seq = desk.exchange(B).next_seq();
     desk.now += Duration::from_secs(3);
     desk.feed(A, Input::Carried(seq));
-    desk.copy_after(
-        B,
-        Duration::from_millis(100),
-        vec![(ClipFormat::Uris, b"manifest".to_vec())],
-    );
+    desk.phantom_after(B, Duration::from_millis(100), vec![ClipFormat::Uris]);
 
     assert_eq!(desk.exchange(B).local_offer(), Some(seq));
     assert!(desk.local(A).ignored.is_empty());
@@ -1233,4 +1241,21 @@ fn a_link_going_before_anything_arrived_still_lets_the_clipboard_go() {
     desk.feed(B, Input::PeerGone(dev(SERVER)));
     assert_eq!(desk.local(B).released, 1);
     assert_eq!(desk.exchange(B).held_offer(), None);
+}
+
+#[test]
+fn a_copy_made_after_its_machine_restarted_is_not_mistaken_for_the_one_before() {
+    // A copy that has arrived now outlives the link it came over, so the
+    // numbering of copies has to outlive the process that made them: a
+    // restarted machine's first copy must not reuse the number of one still
+    // held elsewhere, or the paste gives the old one with nothing said.
+    let mut desk = Desk::new();
+    desk.copy(A, vec![(ClipFormat::Text, b"before".to_vec())]);
+    assert_eq!(desk.paste(B, ClipFormat::Text), Ok(b"before".to_vec()));
+
+    desk.restart(A);
+    desk.copy(A, vec![(ClipFormat::Text, b"after".to_vec())]);
+
+    assert_eq!(desk.paste(B, ClipFormat::Text), Ok(b"after".to_vec()));
+    assert_eq!(desk.paste(SERVER, ClipFormat::Text), Ok(b"after".to_vec()));
 }

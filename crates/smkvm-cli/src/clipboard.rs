@@ -219,6 +219,9 @@ struct Incoming {
 /// given them without fetching them again.
 struct Pasted {
     id: TransferId,
+    /// What the manifest named, exactly: the number alone is not enough
+    /// for something that has to be right.
+    named: Vec<smkvm_proto::FileEntry>,
     top_level: Vec<PathBuf>,
     /// Every file, with the size it landed at.
     files: Vec<(PathBuf, u64)>,
@@ -346,7 +349,10 @@ impl Sharing {
             tickets: HashMap::new(),
             next_ticket: 1,
             offered: VecDeque::new(),
-            next_transfer: 1,
+            // Not from one: a transfer number that repeats after a restart
+            // would let another machine hand over files from before it, as
+            // a copy number repeating did. See `first_counter`.
+            next_transfer: smkvm_core::exchange::first_counter(),
             incoming: None,
             synthetic: HashMap::new(),
             drop_tickets: HashSet::new(),
@@ -921,7 +927,7 @@ impl Sharing {
                 .pasted
                 .iter()
                 .rev()
-                .find(|p| p.id == offer.id && p.intact())
+                .find(|p| p.id == offer.id && p.named == offer.files && p.intact())
             {
                 info!(
                     files = offer.files.len(),
@@ -1185,6 +1191,7 @@ impl Sharing {
             .collect();
         self.pasted.push_back(Pasted {
             id: incoming.id,
+            named: incoming.offer.files.clone(),
             top_level: incoming.landing.top_level.clone(),
             files,
         });
