@@ -707,6 +707,12 @@ impl Sharing {
                     }
                 }
                 Output::ReadLocal { seq, format } => self.read_local(seq, format),
+                Output::Unreadable { formats, why } => warn!(
+                    ?formats,
+                    "a copy here could not be read ({}), so it was not offered to the other \
+                     machines; nothing could have pasted it",
+                    describe(&why)
+                ),
                 Output::Unchanged { formats } => info!(
                     ?formats,
                     "the clipboard here was taken again with what it already held -- another \
@@ -775,13 +781,22 @@ impl Sharing {
         let reader = live.read.clone();
         let done = self.reads_tx.clone();
         tokio::task::spawn_blocking(move || {
-            let result = match reader.lock() {
-                Ok(mut reader) => reader.read(&format).map_err(|e| {
+            let read = || match reader.lock() {
+                Ok(mut reader) => reader.read(&format),
+                Err(_) => Err(ClipboardError::Busy),
+            };
+            // Once more after a moment: the clipboard is held open by other
+            // programs for moments at a time, the clipboard history right
+            // after every copy among them.
+            let result = read()
+                .or_else(|_| {
+                    std::thread::sleep(Duration::from_millis(250));
+                    read()
+                })
+                .map_err(|e| {
                     warn!(?format, "could not read the clipboard: {e}");
                     from_backend(e)
-                }),
-                Err(_) => Err(ClipError::OwnerRefused),
-            };
+                });
             let _ = done.blocking_send(ReadDone {
                 seq,
                 format,

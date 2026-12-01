@@ -42,6 +42,8 @@ struct Local {
     ignored: Vec<ClipSeq>,
     /// Changes it found to hold what was already here.
     unchanged: u32,
+    /// Copies here it could not read, and so did not announce.
+    unreadable: u32,
 }
 
 /// A server and two clients, with every message between them delivered in
@@ -104,6 +106,7 @@ impl Desk {
                 Output::Deliver { ticket, result } => local.delivered.push((ticket, result)),
                 Output::Ignored { seq } => local.ignored.push(seq),
                 Output::Unchanged { .. } => local.unchanged += 1,
+                Output::Unreadable { .. } => local.unreadable += 1,
             }
         }
     }
@@ -130,6 +133,7 @@ impl Desk {
                         }
                         Output::Ignored { seq } => local.ignored.push(seq),
                         Output::Unchanged { .. } => local.unchanged += 1,
+                        Output::Unreadable { .. } => local.unreadable += 1,
                     }
                 }
                 continue;
@@ -170,6 +174,7 @@ impl Desk {
                     Output::Deliver { ticket, result } => local.delivered.push((ticket, result)),
                     Output::Ignored { seq } => local.ignored.push(seq),
                     Output::Unchanged { .. } => local.unchanged += 1,
+                    Output::Unreadable { .. } => local.unreadable += 1,
                 }
             }
         }
@@ -219,12 +224,33 @@ impl Desk {
         self.feed(who, Input::LocalChanged(formats));
     }
 
-    /// `who` announces a copy whose contents cannot be read -- a promise of
-    /// its own it could not keep, say -- `after` from now.
+    /// `who` announces something without having read it, `after` from now:
+    /// what a drag's files are, and what an older build's copies were. Such
+    /// an offer carries no hash.
     fn phantom_after(&mut self, who: u8, after: Duration, formats: Vec<ClipFormat>) {
         self.contents.retain(|(d, _, _)| *d != dev(who));
         self.now += after;
-        self.feed(who, Input::LocalChanged(formats));
+        let now = self.now;
+        let (id, exchange, local) = self
+            .machines
+            .iter_mut()
+            .find(|(d, _, _)| *d == dev(who))
+            .expect("a known machine");
+        let id = *id;
+        let (_, outputs) = exchange.announce(formats, now);
+        for output in outputs {
+            match output {
+                Output::Send { to, msg } => self.wire.push_back((id, to, msg)),
+                Output::OfferLocally { seq, formats } => local.offered.push((seq, formats)),
+                Output::ReleaseLocally => local.released += 1,
+                Output::ReadLocal { seq, format } => local.reads.push((seq, format)),
+                Output::Deliver { ticket, result } => local.delivered.push((ticket, result)),
+                Output::Ignored { seq } => local.ignored.push(seq),
+                Output::Unchanged { .. } => local.unchanged += 1,
+                Output::Unreadable { .. } => local.unreadable += 1,
+            }
+        }
+        self.settle();
     }
 
     /// The offer `who` currently holds from elsewhere.
@@ -1009,18 +1035,22 @@ fn a_copy_noticed_again_while_still_being_read_is_announced_once() {
 }
 
 #[test]
-fn a_copy_that_cannot_be_read_is_still_announced() {
-    // Unreadable is not unchanged: the owner may answer later, to a paste.
+fn a_copy_that_cannot_be_read_is_not_announced() {
+    // A promise left on the clipboard by a process that has gone answers
+    // every read with nothing. A restarted daemon took that for a copy, and
+    // every other machine's good clipboard was replaced with it.
     let mut desk = Desk::new();
+    desk.copy(B, vec![(ClipFormat::Text, b"good".to_vec())]);
+    let good = desk.held(A);
     desk.contents.retain(|(d, _, _)| *d != dev(A));
     desk.now += Duration::from_secs(2);
     desk.feed(A, Input::LocalChanged(vec![ClipFormat::Text]));
 
-    let seq = desk
-        .exchange(A)
-        .local_offer()
-        .expect("announced all the same");
-    assert_eq!(desk.held(B), seq);
+    assert_eq!(desk.local(A).unreadable, 1, "said, not announced");
+    assert_eq!(desk.exchange(A).local_offer(), None);
+    assert_eq!(desk.held(A), good, "A still holds the good copy");
+    assert_eq!(desk.exchange(B).local_offer(), Some(good));
+    assert_eq!(desk.held(SERVER), good, "and so does everyone else");
 }
 
 #[test]

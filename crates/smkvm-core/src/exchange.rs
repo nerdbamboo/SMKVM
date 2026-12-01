@@ -99,6 +99,12 @@ pub enum Output {
     Unchanged {
         formats: Vec<ClipFormat>,
     },
+    /// A copy here could not be read, so it was not announced: nobody
+    /// anywhere could have pasted it. Said so that it can be seen.
+    Unreadable {
+        formats: Vec<ClipFormat>,
+        why: ClipError,
+    },
 }
 
 /// Which spelling of a format the configuration uses.
@@ -561,11 +567,16 @@ impl Exchange {
                     out,
                 );
             }
-            // Unreadable is not the same as unchanged: announced as it always
-            // was, and the paste will say what it finds.
-            Err(_) => {
-                self.commit_local(Some(probe.seq), probe.formats, None, out);
-            }
+            // Not announced. A copy that cannot be read here cannot be
+            // pasted anywhere either, and announcing it replaced every other
+            // machine's good clipboard with nothing: a promise left behind by
+            // a process that has gone answers every read with nothing, and a
+            // restarted daemon took that for a copy. The read has already
+            // been tried twice by the time this arrives.
+            Err(why) => out.push(Output::Unreadable {
+                formats: probe.formats,
+                why,
+            }),
         }
     }
 
