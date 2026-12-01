@@ -14,6 +14,9 @@ smkvm-proto = { path = "../smkvm-proto" }
 smkvm-input = { path = "../smkvm-input" }
 thiserror = { workspace = true }
 tracing = "0.1"
+# Telling a copy apart from the clipboard being taken again with what it
+# already held; the same hash the protocol carries.
+blake3 = { version = "1", features = ["pure"] }
 
 [dev-dependencies]
 proptest = "1"

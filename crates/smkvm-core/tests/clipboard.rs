@@ -40,6 +40,8 @@ struct Local {
     delivered: Vec<(u64, Result<Vec<u8>, ClipError>)>,
     /// Offers from elsewhere it left alone.
     ignored: Vec<ClipSeq>,
+    /// Changes it found to hold what was already here.
+    unchanged: u32,
 }
 
 /// A server and two clients, with every message between them delivered in
@@ -101,6 +103,7 @@ impl Desk {
                 Output::ReadLocal { seq, format } => local.reads.push((seq, format)),
                 Output::Deliver { ticket, result } => local.delivered.push((ticket, result)),
                 Output::Ignored { seq } => local.ignored.push(seq),
+                Output::Unchanged { .. } => local.unchanged += 1,
             }
         }
     }
@@ -126,6 +129,7 @@ impl Desk {
                             local.delivered.push((ticket, result))
                         }
                         Output::Ignored { seq } => local.ignored.push(seq),
+                        Output::Unchanged { .. } => local.unchanged += 1,
                     }
                 }
                 continue;
@@ -165,6 +169,7 @@ impl Desk {
                     Output::ReadLocal { seq, format } => local.reads.push((seq, format)),
                     Output::Deliver { ticket, result } => local.delivered.push((ticket, result)),
                     Output::Ignored { seq } => local.ignored.push(seq),
+                    Output::Unchanged { .. } => local.unchanged += 1,
                 }
             }
         }
@@ -852,4 +857,249 @@ fn announcing_nothing_shareable_offers_nothing() {
     assert_eq!(seq, None);
     assert!(outputs.is_empty());
     assert_eq!(exchange.local_offer(), None);
+}
+
+// A second program sharing clipboards between the same machines -- a remote
+// desktop with its own clipboard sharing, say -- takes a machine's clipboard
+// again with exactly what it already held, whenever this program changes it.
+// The compositor on Linux does the same once or twice for every copy. Each of
+// those is a change notice like any other, and was announced as a new copy:
+// the other machines took it, the other program saw that and sent it back,
+// and round it went several times a second, with every paste asking for a
+// copy already replaced. `copy` here is that program: it puts contents on a
+// machine's clipboard and the machine notices.
+
+#[test]
+fn the_clipboard_taken_again_with_the_copy_already_offered_is_not_a_new_copy() {
+    let mut desk = Desk::new();
+    desk.copy(A, vec![(ClipFormat::Text, b"hello".to_vec())]);
+    let seq = desk.exchange(A).local_offer().expect("A is offering");
+    let offers_on_b = desk.local(B).offered.len();
+
+    desk.copy(A, vec![(ClipFormat::Text, b"hello".to_vec())]);
+
+    assert_eq!(
+        desk.exchange(A).local_offer(),
+        Some(seq),
+        "still the same offer"
+    );
+    assert_eq!(desk.local(A).unchanged, 1, "and A said why it told nobody");
+    assert_eq!(desk.held(B), seq);
+    assert_eq!(
+        desk.local(B).offered.len(),
+        offers_on_b,
+        "B's clipboard left alone"
+    );
+    assert_eq!(desk.paste(B, ClipFormat::Text), Ok(b"hello".to_vec()));
+}
+
+#[test]
+fn the_clipboard_taken_again_with_an_offer_from_elsewhere_is_not_a_copy_either() {
+    // The case the loop actually ran through: B holds A's copy, and the other
+    // program puts that same text on B's clipboard itself.
+    let mut desk = Desk::new();
+    desk.copy(A, vec![(ClipFormat::Text, b"hello".to_vec())]);
+    let seq = desk.held(B);
+
+    desk.copy(B, vec![(ClipFormat::Text, b"hello".to_vec())]);
+
+    assert_eq!(desk.exchange(B).local_offer(), None, "B announced nothing");
+    assert_eq!(desk.local(B).unchanged, 1);
+    assert_eq!(desk.held(B), seq, "and still holds A's offer");
+    assert_eq!(desk.held(SERVER), seq);
+    assert_eq!(
+        desk.exchange(A).local_offer(),
+        Some(seq),
+        "A is still the source"
+    );
+}
+
+#[test]
+fn a_copy_with_fewer_forms_of_the_same_text_is_not_a_new_copy() {
+    // Another program carrying text only takes the clipboard again with the
+    // text of a copy that also had HTML.
+    let mut desk = Desk::new();
+    desk.copy(
+        A,
+        vec![
+            (ClipFormat::Text, b"hello".to_vec()),
+            (ClipFormat::Html, b"<b>hello</b>".to_vec()),
+        ],
+    );
+    let seq = desk.held(B);
+
+    desk.copy(B, vec![(ClipFormat::Text, b"hello".to_vec())]);
+
+    assert_eq!(desk.exchange(B).local_offer(), None);
+    assert_eq!(desk.held(B), seq);
+}
+
+#[test]
+fn different_contents_are_a_copy_even_from_the_same_owner() {
+    let mut desk = Desk::new();
+    desk.copy(A, vec![(ClipFormat::Text, b"hello".to_vec())]);
+    let first = desk.held(B);
+    desk.copy(B, vec![(ClipFormat::Text, b"hello, again".to_vec())]);
+
+    let second = desk
+        .exchange(B)
+        .local_offer()
+        .expect("B copied something new");
+    assert_ne!(second, first);
+    assert_eq!(desk.held(A), second);
+    assert_eq!(
+        desk.paste(A, ClipFormat::Text),
+        Ok(b"hello, again".to_vec())
+    );
+}
+
+#[test]
+fn the_same_text_copied_again_after_something_else_is_a_copy() {
+    // Only what is on this machine's clipboard now is compared: once a copy
+    // elsewhere has replaced it, copying the old text again is news.
+    let mut desk = Desk::new();
+    desk.copy(A, vec![(ClipFormat::Text, b"one".to_vec())]);
+    desk.copy(B, vec![(ClipFormat::Text, b"two".to_vec())]);
+    desk.copy(A, vec![(ClipFormat::Text, b"one".to_vec())]);
+
+    let seq = desk.exchange(A).local_offer().expect("A copied again");
+    assert_eq!(desk.held(B), seq);
+    assert_eq!(desk.paste(B, ClipFormat::Text), Ok(b"one".to_vec()));
+}
+
+#[test]
+fn two_sharers_racing_with_the_same_text_settle_without_a_loop() {
+    // The other program reaches B before this one does: A's copy and B's
+    // re-take of the same text are both announced, once. After that, every
+    // re-take on either side is the same contents and nothing more goes out.
+    let mut desk = Desk::new();
+    desk.contents.retain(|(d, _, _)| *d != dev(A));
+    desk.contents
+        .push((dev(A), ClipFormat::Text, b"racing".to_vec()));
+    desk.now += Duration::from_secs(2);
+    desk.feed_quietly(A, Input::LocalChanged(vec![ClipFormat::Text]));
+    desk.copy(B, vec![(ClipFormat::Text, b"racing".to_vec())]);
+    let offers_after_race = desk.local(SERVER).offered.len();
+    assert!(
+        offers_after_race <= 2,
+        "{offers_after_race} offers for one copy"
+    );
+
+    for _ in 0..5 {
+        desk.copy(A, vec![(ClipFormat::Text, b"racing".to_vec())]);
+        desk.copy(B, vec![(ClipFormat::Text, b"racing".to_vec())]);
+    }
+    assert_eq!(
+        desk.local(SERVER).offered.len(),
+        offers_after_race,
+        "nothing went round again"
+    );
+    for who in [SERVER, A, B] {
+        if desk.exchange(who).held_offer().is_some() {
+            assert_eq!(desk.paste(who, ClipFormat::Text), Ok(b"racing".to_vec()));
+        }
+    }
+}
+
+#[test]
+fn a_copy_noticed_again_while_still_being_read_is_announced_once() {
+    // The compositor's second notice arriving before the first has been read.
+    let mut desk = Desk::new();
+    desk.contents
+        .push((dev(A), ClipFormat::Text, b"second".to_vec()));
+    desk.now += Duration::from_secs(2);
+    desk.feed_quietly(A, Input::LocalChanged(vec![ClipFormat::Text]));
+    desk.feed_quietly(A, Input::LocalChanged(vec![ClipFormat::Text]));
+    desk.settle();
+
+    assert_eq!(desk.local(B).offered.len(), 1, "one offer reached B");
+    assert_eq!(desk.paste(B, ClipFormat::Text), Ok(b"second".to_vec()));
+}
+
+#[test]
+fn a_copy_that_cannot_be_read_is_still_announced() {
+    // Unreadable is not unchanged: the owner may answer later, to a paste.
+    let mut desk = Desk::new();
+    desk.contents.retain(|(d, _, _)| *d != dev(A));
+    desk.now += Duration::from_secs(2);
+    desk.feed(A, Input::LocalChanged(vec![ClipFormat::Text]));
+
+    let seq = desk
+        .exchange(A)
+        .local_offer()
+        .expect("announced all the same");
+    assert_eq!(desk.held(B), seq);
+}
+
+#[test]
+fn a_copy_of_files_is_announced_without_being_read_first() {
+    // What would be compared for files is a manifest made afresh on every
+    // read, so there is nothing to gain by reading it.
+    let mut desk = Desk::new();
+    desk.now += Duration::from_secs(2);
+    let before = desk.local(A).reads.len();
+    desk.feed_quietly(A, Input::LocalChanged(vec![ClipFormat::Uris]));
+    assert_eq!(desk.local(A).reads.len(), before, "nothing read");
+    desk.settle();
+    assert!(desk.exchange(A).local_offer().is_some());
+}
+
+#[test]
+fn an_offer_passed_on_by_the_server_keeps_the_hash_it_came_with() {
+    // A client can tell the same text put back on its clipboard from a copy
+    // only if the hash the copier made reaches it through the hub.
+    let now = Instant::now();
+    let mut a = Exchange::new(dev(A), ALL.to_vec(), LIMIT);
+    a.handle(Input::PeerUp(dev(SERVER)), now);
+    let read = a.handle(Input::LocalChanged(vec![ClipFormat::Text]), now);
+    let [Output::ReadLocal { seq, format }] = read.as_slice() else {
+        panic!("a copy is read before it is announced: {read:?}");
+    };
+    let announced = a.handle(
+        Input::ReadDone {
+            seq: *seq,
+            format: format.clone(),
+            result: Ok(b"hello".to_vec()),
+        },
+        now,
+    );
+    let [Output::Send {
+        msg: Bulk::ClipOffer(made),
+        ..
+    }] = announced.as_slice()
+    else {
+        panic!("announced once: {announced:?}");
+    };
+    let hash = made.entries[0]
+        .hash
+        .expect("the copier says what it hashed to");
+
+    let mut server = Exchange::new(dev(SERVER), ALL.to_vec(), LIMIT);
+    server.handle(Input::PeerUp(dev(A)), now);
+    server.handle(Input::PeerUp(dev(B)), now);
+    let passed = server.handle(
+        Input::FromPeer {
+            from: dev(A),
+            msg: Bulk::ClipOffer(made.clone()),
+        },
+        now,
+    );
+    // And a machine that connects afterwards is told the same.
+    let late = server.handle(Input::PeerUp(dev(3 + 1)), now);
+    let sent: Vec<_> = passed
+        .into_iter()
+        .chain(late)
+        .filter_map(|o| match o {
+            Output::Send {
+                msg: Bulk::ClipOffer(o),
+                ..
+            } => Some(o),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(sent.len(), 2, "to B, and to the late arrival");
+    for o in sent {
+        assert_eq!(o.seq, made.seq);
+        assert_eq!(o.entries[0].hash, Some(hash), "passed on as it came");
+    }
 }

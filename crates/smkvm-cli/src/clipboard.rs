@@ -506,18 +506,23 @@ impl Sharing {
         };
         let outputs = self.exchange.handle(input, now);
         let sends = self.apply(outputs);
-        if announcing {
-            // What came of it, either way. An announcement that
-            // reaches nobody and an announcement that was never made
-            // look identical from the far end, and telling those two
-            // apart is the whole of the question this is for.
-            match sends.len() {
-                0 => info!(
-                    "nothing went out about it: either no other machine is connected, or \
-                     the exchange had nothing to announce"
-                ),
-                n => info!("told {n} machine(s) about it"),
-            }
+        // What came of it, either way. An announcement that reaches nobody
+        // and an announcement that was never made look identical from the
+        // far end, and telling those two apart is the whole of the question
+        // this is for. A copy is read before it is announced, so the
+        // announcement usually goes out when that read comes back rather
+        // than with the notice.
+        let offers = sends
+            .iter()
+            .filter(|(_, msg)| matches!(msg, Bulk::ClipOffer(_)))
+            .count();
+        if offers > 0 {
+            info!("told {offers} machine(s) about the copy");
+        } else if announcing && !self.exchange.reading_a_copy() {
+            info!(
+                "nothing went out about it: either no other machine is connected, or \
+                 the exchange had nothing to announce"
+            );
         }
         sends
     }
@@ -639,6 +644,12 @@ impl Sharing {
                     }
                 }
                 Output::ReadLocal { seq, format } => self.read_local(seq, format),
+                Output::Unchanged { formats } => info!(
+                    ?formats,
+                    "the clipboard here was taken again with what it already held -- another \
+                     program sharing clipboards, or the desktop keeping a copy -- so the other \
+                     machines were not told of a new copy"
+                ),
                 Output::Ignored { seq } => info!(
                     device = %seq.device.short(),
                     "a copy announced by another machine was left alone: the cursor had \

@@ -241,22 +241,6 @@ say what each one was. What remains:
   pid from `status.toml` stops it properly.
 - **Log lines print `DeviceId` as thirty-two decimal bytes.** Hex, or the
   machine's name, would make the clipboard lines readable.
-- **A second program sharing the same clipboards makes a loop with this
-  one.** Found with a remote-desktop session from a Windows laptop to the
-  Linux box, the tool's own clipboard sharing on. This program put the Linux
-  copy on the laptop; the tool on the laptop read it and sent it back; the
-  tool on Linux took the X11 CLIPBOARD again -- same text, new timestamp,
-  its own window -- and the watcher reported that as a copy, which went out
-  under a new sequence and came round again, four to six times a second for
-  hours. Every paste then asked for a copy already replaced and got nothing.
-  Owner checks cannot see it, because the owner really is somebody else
-  each time. What would stop it here is treating a change whose contents
-  match what this machine already holds -- the copy it announced or the one
-  it took -- as no change; that needs the contents read on every notice.
-  Until then, turn off clipboard sharing in one of the two, on the machines
-  both of them reach. To find the other sharer on Linux: the CLIPBOARD
-  owner's XFixes notices arrive a few hundred milliseconds apart from one
-  window, and XRes turns that window into a pid.
 - **Screens nobody placed follow a fixed one only on a machine that has
   one.** A screen placed by hand or by the configuration is fixed; the rest
   are placed by `Layout::auto_place`. On a machine with a fixed screen here,
@@ -1588,6 +1572,21 @@ what makes that true and has a property test over every starting state.
 `sc delete SMKVMSystem` is the hand version if the CLI cannot be run.
 
 ## Traps that have already cost time
+
+**Another program sharing the same clipboards made a loop with this one.**
+Found with a remote-desktop session from a Windows laptop to the Linux box,
+the tool's own clipboard sharing on: this program put the Linux copy on the
+laptop, the tool sent it back, the tool on Linux took the X11 CLIPBOARD again
+-- same text, new timestamp, its own window -- and that was announced as a
+copy, four to six times a second for hours, while every paste asked for a
+copy already replaced. Owner checks cannot see it, because the owner really
+is somebody else each time; GNOME's own re-takes of the clipboard after a
+copy are the same thing in miniature. A copy is now read before it is
+announced, and contents that hash to what the machine already holds -- its
+own last copy, or the offer it took, whose hash travels with the offer -- are
+logged as taken again and not announced (`exchange::Probe`). To find such a
+program on Linux: the CLIPBOARD owner's XFixes notices arriving a few hundred
+milliseconds apart from one window, and XRes to turn that window into a pid.
 
 **A Linux login can come back as Wayland.** On Ubuntu with the NVIDIA driver,
 GDM chooses between Xorg and Wayland at every boot, and a driver or kernel

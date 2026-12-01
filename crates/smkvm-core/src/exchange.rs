@@ -93,6 +93,12 @@ pub enum Output {
     Ignored {
         seq: ClipSeq,
     },
+    /// The clipboard here changed hands but holds what it already held, so
+    /// nothing was announced. Nothing to carry out; said so that it can be
+    /// seen.
+    Unchanged {
+        formats: Vec<ClipFormat>,
+    },
 }
 
 /// Which spelling of a format the configuration uses.
@@ -124,9 +130,46 @@ struct Held {
     /// client fetches everything through the server.
     from: DeviceId,
     formats: Vec<ClipFormat>,
+    /// The hashes the offer came with, by format, passed on as they came.
+    hashes: Vec<(ClipFormat, Digest)>,
     /// When the offer was put on the local clipboard, so a change notice that
     /// is merely our own offer arriving can be told from a real copy.
     placed: Instant,
+}
+
+/// BLAKE3 of some contents: what [`ClipEntry::hash`] carries.
+type Digest = [u8; 32];
+
+fn digest(bytes: &[u8]) -> Digest {
+    blake3::hash(bytes).into()
+}
+
+/// A copy noticed here, being read before anybody is told of it.
+///
+/// A change notice says only that the clipboard changed hands. Another
+/// program that shares clipboards between the same machines -- a remote
+/// desktop, a phone link -- takes it again with exactly what it held, every
+/// time this program puts something on it, and the compositor on Linux takes
+/// it again once or twice for every copy. Announced, each of those is a new
+/// copy for the other machines, which take it, which the other program sees
+/// and sends back: a loop, four to six times a second, in which every paste
+/// asks for a copy already replaced. So the contents are looked at first, and
+/// a change to what is already here is not news.
+#[derive(Debug, Clone, PartialEq)]
+struct Probe {
+    seq: ClipSeq,
+    formats: Vec<ClipFormat>,
+    /// The one format read to decide.
+    format: ClipFormat,
+}
+
+/// Which format to read to tell a copy from the same contents again: the
+/// cheapest one that says what was copied. A file list is left out, because
+/// what is compared for it is a manifest made afresh on every read.
+fn probe_format(formats: &[ClipFormat]) -> Option<ClipFormat> {
+    [ClipFormat::Text, ClipFormat::Html, ClipFormat::Png]
+        .into_iter()
+        .find(|f| formats.contains(f))
 }
 
 /// Contents on their way from another machine.
@@ -179,6 +222,11 @@ pub struct Exchange {
 
     /// What this machine's own clipboard is offering, if anything.
     local: Option<(ClipSeq, Vec<ClipFormat>)>,
+    /// The hash of one format of `local`, when it was read before being
+    /// announced.
+    local_digest: Option<(ClipFormat, Digest)>,
+    /// A copy noticed here and being read before it is announced.
+    probe: Option<Probe>,
     /// The offer from elsewhere that this machine's clipboard currently holds.
     remote: Option<Held>,
     /// Contents that can be served straight away: our own clipboard once read,
@@ -208,6 +256,8 @@ impl Exchange {
             max_bytes,
             enabled: true,
             local: None,
+            local_digest: None,
+            probe: None,
             remote: None,
             cache: HashMap::new(),
             reading: BTreeSet::new(),
@@ -235,6 +285,11 @@ impl Exchange {
     /// The offer this machine is currently making, if any.
     pub fn local_offer(&self) -> Option<ClipSeq> {
         self.local.as_ref().map(|(seq, _)| *seq)
+    }
+
+    /// Whether a copy noticed here is being read before it is announced.
+    pub fn reading_a_copy(&self) -> bool {
+        self.probe.is_some()
     }
 
     /// The offer from elsewhere this machine currently holds, if any.
@@ -272,9 +327,46 @@ impl Exchange {
 
     fn current_offer(&self) -> Option<ClipOffer> {
         if let Some((seq, formats)) = &self.local {
-            return Some(offer(*seq, formats));
+            let hashes: Vec<(ClipFormat, Digest)> = self.local_digest.iter().cloned().collect();
+            return Some(offer(*seq, formats, &hashes));
         }
-        self.remote.as_ref().map(|h| offer(h.seq, &h.formats))
+        self.remote
+            .as_ref()
+            .map(|h| offer(h.seq, &h.formats, &h.hashes))
+    }
+
+    /// The hash of `format` of the offer held from elsewhere: as it came with
+    /// the offer, or of the contents once they have been fetched.
+    fn held_digest(&self, format: &ClipFormat) -> Option<Digest> {
+        let held = self.remote.as_ref()?;
+        if let Some((_, d)) = held.hashes.iter().find(|(f, _)| f == format) {
+            return Some(*d);
+        }
+        self.cache
+            .get(&(held.seq, format.clone()))
+            .map(|bytes| digest(bytes))
+    }
+
+    /// Whether this machine's clipboard already holds what was just read off
+    /// it: `formats`, with `format` hashing to `seen`.
+    fn holds_already(&self, formats: &[ClipFormat], format: &ClipFormat, seen: &Digest) -> bool {
+        let within = |held: &[ClipFormat]| formats.iter().all(|f| held.contains(f));
+        if let Some((_, local)) = &self.local {
+            if within(local)
+                && self
+                    .local_digest
+                    .as_ref()
+                    .is_some_and(|(f, d)| f == format && d == seen)
+            {
+                return true;
+            }
+        }
+        if let Some(held) = &self.remote {
+            if within(&held.formats) && self.held_digest(format) == Some(*seen) {
+                return true;
+            }
+        }
+        false
     }
 
     fn peer_up(&mut self, peer: DeviceId, out: &mut Vec<Output>) {
@@ -330,18 +422,20 @@ impl Exchange {
         now: Instant,
     ) -> (Option<ClipSeq>, Vec<Output>) {
         let mut out = Vec::new();
-        let before = self.counter;
-        self.local_changed(formats, now, &mut out);
-        let seq = (self.counter != before).then_some(ClipSeq {
-            device: self.me,
-            counter: self.counter,
-        });
+        // Not read first: these are files the cursor carried off, not
+        // something that appeared on the clipboard, so there is nothing a
+        // second sharer could have put back.
+        let seq = self
+            .usable_change(formats, now)
+            .map(|formats| self.commit_local(None, formats, None, &mut out));
         (seq, out)
     }
 
-    fn local_changed(&mut self, formats: Vec<ClipFormat>, now: Instant, out: &mut Vec<Output>) {
+    /// The formats of a change notice worth acting on, or `None` for one that
+    /// says nothing new.
+    fn usable_change(&self, formats: Vec<ClipFormat>, now: Instant) -> Option<Vec<ClipFormat>> {
         if !self.enabled {
-            return;
+            return None;
         }
         let formats: Vec<ClipFormat> = formats
             .into_iter()
@@ -354,7 +448,7 @@ impl Exchange {
         // `remote` away on its strength left peers offering a sequence this
         // machine had forgotten, and their next paste refused as stale.
         if formats.is_empty() {
-            return;
+            return None;
         }
 
         // Our own offer coming back round as a change. The backends catch this
@@ -364,32 +458,112 @@ impl Exchange {
             let echo = now.duration_since(held.placed) <= ECHO_WINDOW
                 && formats.iter().all(|f| held.formats.contains(f));
             if echo {
-                return;
+                return None;
             }
         }
+        Some(formats)
+    }
 
+    fn local_changed(&mut self, formats: Vec<ClipFormat>, now: Instant, out: &mut Vec<Output>) {
+        let Some(formats) = self.usable_change(formats, now) else {
+            return;
+        };
+        let Some(format) = probe_format(&formats) else {
+            self.commit_local(None, formats, None, out);
+            return;
+        };
+        // Read it before telling anybody: see [`Probe`]. A later notice
+        // replaces this one, and the answer to this one is then ignored.
+        self.counter += 1;
+        let seq = ClipSeq {
+            device: self.me,
+            counter: self.counter,
+        };
+        self.probe = Some(Probe {
+            seq,
+            formats,
+            format: format.clone(),
+        });
+        out.push(Output::ReadLocal { seq, format });
+    }
+
+    /// What reading a noticed copy found.
+    fn probed(&mut self, probe: Probe, result: Result<Vec<u8>, ClipError>, out: &mut Vec<Output>) {
+        if !self.enabled {
+            return;
+        }
+        match result {
+            Ok(bytes) => {
+                let seen = digest(&bytes);
+                if self.holds_already(&probe.formats, &probe.format, &seen) {
+                    out.push(Output::Unchanged {
+                        formats: probe.formats,
+                    });
+                    return;
+                }
+                let keep = (bytes.len() as u64 <= self.max_bytes).then_some(bytes);
+                self.commit_local(
+                    Some(probe.seq),
+                    probe.formats,
+                    Some((probe.format, seen, keep)),
+                    out,
+                );
+            }
+            // Unreadable is not the same as unchanged: announced as it always
+            // was, and the paste will say what it finds.
+            Err(_) => {
+                self.commit_local(Some(probe.seq), probe.formats, None, out);
+            }
+        }
+    }
+
+    /// Make `formats` this machine's offer and tell every peer. `seq` is the
+    /// one a probe already took, if there was one. Returns the offer's
+    /// sequence.
+    fn commit_local(
+        &mut self,
+        seq: Option<ClipSeq>,
+        formats: Vec<ClipFormat>,
+        read: Option<(ClipFormat, Digest, Option<Vec<u8>>)>,
+        out: &mut Vec<Output>,
+    ) -> ClipSeq {
+        // A copy made since supersedes one still being read.
+        self.probe = None;
         if let Some((old, _)) = self.local.take() {
             self.forget(old, out);
         }
+        self.local_digest = None;
         // Whatever was held from elsewhere has been replaced on the clipboard
         // by the copy that just happened.
         if let Some(held) = self.remote.take() {
             self.forget(held.seq, out);
         }
 
-        self.counter += 1;
-        let seq = ClipSeq {
-            device: self.me,
-            counter: self.counter,
-        };
+        let seq = seq.unwrap_or_else(|| {
+            self.counter += 1;
+            ClipSeq {
+                device: self.me,
+                counter: self.counter,
+            }
+        });
         self.local = Some((seq, formats.clone()));
-        let announcement = offer(seq, &formats);
+        let mut hashes = Vec::new();
+        if let Some((format, seen, bytes)) = read {
+            hashes.push((format.clone(), seen));
+            self.local_digest = Some((format.clone(), seen));
+            // Already read, so the first paste anywhere need not read again.
+            if let Some(bytes) = bytes {
+                self.cache.insert((seq, format), bytes);
+            }
+        }
+        let announcement = offer(seq, &formats, &hashes);
         for peer in &self.peers {
             out.push(Output::Send {
                 to: *peer,
                 msg: Bulk::ClipOffer(announcement.clone()),
             });
         }
+        seq
     }
 
     fn peer_said(&mut self, from: DeviceId, msg: Bulk, now: Instant, out: &mut Vec<Output>) {
@@ -472,7 +646,8 @@ impl Exchange {
                 return;
             }
         }
-        self.take(from, offer.seq, formats, now, out);
+        let hashes = hashes_of(&offer, &formats);
+        self.take(from, offer.seq, formats, hashes, now, out);
     }
 
     /// The formats of an offer that this machine shares.
@@ -493,7 +668,8 @@ impl Exchange {
             Some((from, offer)) if offer.seq == seq => {
                 let formats = self.shareable(&offer);
                 if self.enabled && !formats.is_empty() {
-                    self.take(from, seq, formats, now, out);
+                    let hashes = hashes_of(&offer, &formats);
+                    self.take(from, seq, formats, hashes, now, out);
                 }
             }
             other => {
@@ -509,14 +685,19 @@ impl Exchange {
         from: DeviceId,
         seq: ClipSeq,
         formats: Vec<ClipFormat>,
+        hashes: Vec<(ClipFormat, Digest)>,
         now: Instant,
         out: &mut Vec<Output>,
     ) {
+        // A copy noticed here and still being read is older than this offer,
+        // which has already replaced it on the clipboard.
+        self.probe = None;
         // Whatever this machine was offering is superseded by the copy that
         // just happened elsewhere, exactly as a local copy would supersede it.
         if let Some((old, _)) = self.local.take() {
             self.forget(old, out);
         }
+        self.local_digest = None;
         if let Some(held) = self.remote.take() {
             if held.seq != seq {
                 self.forget(held.seq, out);
@@ -526,6 +707,7 @@ impl Exchange {
             seq,
             from,
             formats: formats.clone(),
+            hashes: hashes.clone(),
             placed: now,
         });
         out.push(Output::OfferLocally {
@@ -534,17 +716,7 @@ impl Exchange {
         });
         // The hub passes it on. A client has no other peers, so this does
         // nothing there.
-        let forwarded = ClipOffer {
-            seq,
-            entries: formats
-                .iter()
-                .map(|f| ClipEntry {
-                    format: f.clone(),
-                    bytes: None,
-                    hash: None,
-                })
-                .collect(),
-        };
+        let forwarded = offer(seq, &formats, &hashes);
         for peer in self.peers.iter().filter(|p| **p != from) {
             out.push(Output::Send {
                 to: *peer,
@@ -744,6 +916,15 @@ impl Exchange {
         result: Result<Vec<u8>, ClipError>,
         out: &mut Vec<Output>,
     ) {
+        if self
+            .probe
+            .as_ref()
+            .is_some_and(|p| p.seq == seq && p.format == format)
+        {
+            let probe = self.probe.take().expect("just looked");
+            self.probed(probe, result, out);
+            return;
+        }
         let key = (seq, format.clone());
         self.reading.remove(&key);
         let still_ours = self.local.as_ref().is_some_and(|(s, _)| *s == seq);
@@ -854,7 +1035,7 @@ impl Exchange {
     }
 }
 
-fn offer(seq: ClipSeq, formats: &[ClipFormat]) -> ClipOffer {
+fn offer(seq: ClipSeq, formats: &[ClipFormat], hashes: &[(ClipFormat, Digest)]) -> ClipOffer {
     ClipOffer {
         seq,
         entries: formats
@@ -862,10 +1043,20 @@ fn offer(seq: ClipSeq, formats: &[ClipFormat]) -> ClipOffer {
             .map(|f| ClipEntry {
                 format: f.clone(),
                 bytes: None,
-                hash: None,
+                hash: hashes.iter().find(|(h, _)| h == f).map(|(_, d)| *d),
             })
             .collect(),
     }
+}
+
+/// The hashes an offer came with, for the formats this machine takes.
+fn hashes_of(offer: &ClipOffer, formats: &[ClipFormat]) -> Vec<(ClipFormat, Digest)> {
+    offer
+        .entries
+        .iter()
+        .filter(|e| formats.contains(&e.format))
+        .filter_map(|e| e.hash.map(|d| (e.format.clone(), d)))
+        .collect()
 }
 
 /// The one chunk that answers a request for `offset`.
