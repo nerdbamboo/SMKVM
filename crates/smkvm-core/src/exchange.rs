@@ -329,7 +329,7 @@ impl Exchange {
         let mut out = Vec::new();
         match input {
             Input::PeerUp(peer) => self.peer_up(peer, &mut out),
-            Input::PeerGone(peer) => self.peer_gone(peer, &mut out),
+            Input::PeerGone(peer) => self.peer_gone(peer, now, &mut out),
             Input::LocalChanged(formats) => self.local_changed(formats, now, &mut out),
             Input::FromPeer { from, msg } => self.peer_said(from, msg, now, &mut out),
             Input::Wanted {
@@ -415,7 +415,7 @@ impl Exchange {
         }
     }
 
-    fn peer_gone(&mut self, peer: DeviceId, out: &mut Vec<Output>) {
+    fn peer_gone(&mut self, peer: DeviceId, now: Instant, out: &mut Vec<Output>) {
         self.peers.remove(&peer);
         let gone: Vec<(ClipSeq, ClipFormat)> = self
             .fetching
@@ -432,6 +432,30 @@ impl Exchange {
         self.waiting
             .retain(|w| !matches!(w.who, Waiter::Relay { to, .. } if to == peer));
         if self.remote.as_ref().is_some_and(|h| h.from == peer) {
+            // What has already arrived stays: the link going -- the server
+            // restarting, a network blip, this daemon stopping -- used to
+            // empty the clipboard here of a copy that was already in hand,
+            // and the person pasted nothing. Only the forms that never
+            // arrived go, because nothing can fetch them now.
+            let held = self.remote.as_mut().expect("checked");
+            let arrived: Vec<ClipFormat> = held
+                .formats
+                .iter()
+                .filter(|f| self.cache.contains_key(&(held.seq, (*f).clone())))
+                .cloned()
+                .collect();
+            if !arrived.is_empty() {
+                held.hashes.retain(|(f, _)| arrived.contains(f));
+                if arrived.len() < held.formats.len() {
+                    held.formats = arrived.clone();
+                    held.placed = now;
+                    out.push(Output::OfferLocally {
+                        seq: held.seq,
+                        formats: arrived,
+                    });
+                }
+                return;
+            }
             let seq = self.remote.take().map(|h| h.seq);
             if let Some(seq) = seq {
                 self.forget(seq, out);
@@ -856,6 +880,13 @@ impl Exchange {
     ) {
         let key = (seq, format.clone());
         if self.fetching.contains_key(&key) {
+            return;
+        }
+        if !self.peers.contains(&from) {
+            // Kept after its machine went, for what had arrived; this form
+            // had not, and nobody can fetch it now. Said at once rather than
+            // left to time out.
+            self.fail_waiters(&seq, &format, ClipError::Stale, out);
             return;
         }
         self.fetching.insert(

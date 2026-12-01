@@ -916,7 +916,14 @@ fn owner_thread(
             }
         }
     }
-    take_back(&mut owner, &mut idle);
+    // Going away: the connection closes and the server lets the clipboard go
+    // by itself. Giving it back first, as a release does, reads to a
+    // clipboard manager as the clipboard being emptied, and GNOME then drops
+    // the copy it had kept -- so stopping this daemon emptied the clipboard.
+    // Closing without a word reads as the owner having gone, and GNOME
+    // carries on with its copy, as it does for any application that quits.
+    published.store(0, Ordering::Relaxed);
+    drop(owner);
 }
 
 // ---------------------------------------------------------------------------

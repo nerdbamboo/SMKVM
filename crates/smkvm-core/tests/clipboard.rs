@@ -1142,3 +1142,65 @@ fn a_copy_made_on_another_machines_own_keyboard_is_taken_where_the_cursor_is() {
         Ok(b"typed on B itself".to_vec())
     );
 }
+
+// The link to the machine a copy came from going away -- the server
+// restarting, a network blip, this daemon stopping -- used to empty the
+// clipboard here even when the copy had already arrived, and the person
+// pasted nothing.
+
+#[test]
+fn a_link_going_keeps_a_copy_that_had_already_arrived() {
+    let mut desk = Desk::new();
+    desk.copy(A, vec![(ClipFormat::Text, b"hello".to_vec())]);
+    let seq = desk.held(B);
+    assert_eq!(desk.paste(B, ClipFormat::Text), Ok(b"hello".to_vec()));
+
+    desk.feed(B, Input::PeerGone(dev(SERVER)));
+
+    assert_eq!(desk.local(B).released, 0, "the clipboard was not emptied");
+    assert_eq!(desk.held(B), seq);
+    assert_eq!(desk.paste(B, ClipFormat::Text), Ok(b"hello".to_vec()));
+
+    // And when the link is back the same copy is simply carried on with.
+    desk.feed(SERVER, Input::PeerUp(dev(B)));
+    desk.feed(B, Input::PeerUp(dev(SERVER)));
+    assert_eq!(desk.held(B), seq);
+    assert_eq!(desk.paste(B, ClipFormat::Text), Ok(b"hello".to_vec()));
+}
+
+#[test]
+fn only_the_forms_that_arrived_are_kept_and_the_rest_fail_at_once() {
+    let mut desk = Desk::new();
+    desk.copy(
+        A,
+        vec![
+            (ClipFormat::Text, b"hello".to_vec()),
+            (ClipFormat::Html, b"<b>hello</b>".to_vec()),
+        ],
+    );
+    let seq = desk.held(B);
+    assert_eq!(desk.paste(B, ClipFormat::Text), Ok(b"hello".to_vec()));
+
+    desk.feed(B, Input::PeerGone(dev(SERVER)));
+
+    assert_eq!(
+        desk.local(B).offered.last(),
+        Some(&(seq, vec![ClipFormat::Text])),
+        "offered again with only what is here"
+    );
+    assert_eq!(desk.paste(B, ClipFormat::Text), Ok(b"hello".to_vec()));
+    assert_eq!(
+        desk.paste(B, ClipFormat::Html),
+        Err(ClipError::Stale),
+        "answered at once, not left to time out"
+    );
+}
+
+#[test]
+fn a_link_going_before_anything_arrived_still_lets_the_clipboard_go() {
+    let mut desk = Desk::new();
+    desk.copy(A, vec![(ClipFormat::Text, b"hello".to_vec())]);
+    desk.feed(B, Input::PeerGone(dev(SERVER)));
+    assert_eq!(desk.local(B).released, 1);
+    assert_eq!(desk.exchange(B).held_offer(), None);
+}
