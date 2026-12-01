@@ -219,6 +219,14 @@ impl Desk {
         self.feed(who, Input::LocalChanged(formats));
     }
 
+    /// `who` announces a copy whose contents cannot be read -- a promise of
+    /// its own it could not keep, say -- `after` from now.
+    fn phantom_after(&mut self, who: u8, after: Duration, formats: Vec<ClipFormat>) {
+        self.contents.retain(|(d, _, _)| *d != dev(who));
+        self.now += after;
+        self.feed(who, Input::LocalChanged(formats));
+    }
+
     /// The offer `who` currently holds from elsewhere.
     fn held(&self, who: u8) -> ClipSeq {
         self.exchange(who)
@@ -468,11 +476,7 @@ fn a_copy_announced_elsewhere_while_the_person_is_here_is_left_alone() {
         "a copy made where the person is still goes everywhere"
     );
 
-    desk.copy_after(
-        B,
-        Duration::from_secs(10),
-        vec![(ClipFormat::Text, b"not the person's".to_vec())],
-    );
+    desk.phantom_after(B, Duration::from_secs(10), vec![ClipFormat::Text]);
     let theirs = desk.exchange(B).local_offer().expect("B announced it");
 
     assert_eq!(
@@ -513,11 +517,7 @@ fn a_copy_made_just_before_the_cursor_crossed_is_still_taken() {
 fn once_the_cursor_has_left_a_copy_elsewhere_is_taken_again() {
     let mut desk = Desk::new();
     desk.feed(A, Input::CursorHere(true));
-    desk.copy_after(
-        B,
-        Duration::from_secs(10),
-        vec![(ClipFormat::Text, b"while A had the cursor".to_vec())],
-    );
+    desk.phantom_after(B, Duration::from_secs(10), vec![ClipFormat::Text]);
     assert_eq!(desk.local(A).ignored.len(), 1);
 
     desk.feed(A, Input::CursorHere(false));
@@ -539,11 +539,7 @@ fn being_told_again_that_the_cursor_is_here_does_not_restart_the_grace() {
     desk.feed(A, Input::CursorHere(true));
     desk.now += Duration::from_secs(10);
     desk.feed(A, Input::CursorHere(true));
-    desk.copy_after(
-        B,
-        Duration::from_millis(500),
-        vec![(ClipFormat::Text, b"not the person's".to_vec())],
-    );
+    desk.phantom_after(B, Duration::from_millis(500), vec![ClipFormat::Text]);
     assert_eq!(
         desk.local(A).ignored.len(),
         1,
@@ -581,11 +577,7 @@ fn a_copy_left_alone_stays_alone_when_the_link_comes_back() {
     desk.feed(A, Input::CursorHere(true));
     desk.copy(A, vec![(ClipFormat::Text, b"mine".to_vec())]);
     let mine = desk.exchange(A).local_offer().expect("A offers its copy");
-    desk.copy_after(
-        B,
-        Duration::from_secs(10),
-        vec![(ClipFormat::Text, b"not the person's".to_vec())],
-    );
+    desk.phantom_after(B, Duration::from_secs(10), vec![ClipFormat::Text]);
     assert_eq!(desk.held(SERVER).device, dev(B), "the hub moved on");
 
     desk.feed(A, Input::CursorHere(false));
@@ -1102,4 +1094,25 @@ fn an_offer_passed_on_by_the_server_keeps_the_hash_it_came_with() {
         assert_eq!(o.seq, made.seq);
         assert_eq!(o.entries[0].hash, Some(hash), "passed on as it came");
     }
+}
+
+#[test]
+fn a_copy_made_on_another_machines_own_keyboard_is_taken_where_the_cursor_is() {
+    // A laptop has a keyboard of its own. The person copies on it directly
+    // while the cursor the desk shares sits on another machine, then pastes
+    // there: the copy was read where it was made, so it is theirs.
+    let mut desk = Desk::new();
+    desk.feed(A, Input::CursorHere(true));
+    desk.copy_after(
+        B,
+        Duration::from_secs(10),
+        vec![(ClipFormat::Text, b"typed on B itself".to_vec())],
+    );
+
+    assert!(desk.local(A).ignored.is_empty(), "nothing left alone");
+    assert_eq!(desk.held(A).device, dev(B));
+    assert_eq!(
+        desk.paste(A, ClipFormat::Text),
+        Ok(b"typed on B itself".to_vec())
+    );
 }

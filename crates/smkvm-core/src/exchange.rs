@@ -631,16 +631,23 @@ impl Exchange {
             {
                 return;
             }
-            // While the person is here, a copy elsewhere is not theirs: the
-            // keyboard they would have made it with is typing here. What
-            // arrives anyway is some other machine putting its own clipboard
-            // back -- one that nobody was using once did so a few hundred
-            // times a day, and each time what had just been copied here was
-            // replaced with something nobody could paste.
+            // While the person is here, a copy elsewhere that could not even
+            // be read where it was made is not theirs. One machine nobody was
+            // using once announced its own clipboard a few hundred times a
+            // day -- a promise of its own it could not keep, taken for a copy
+            // -- and each time what had just been copied here was replaced
+            // with something nobody could paste.
+            //
+            // A copy that was read and hashed where it was made is real, and
+            // is taken wherever the cursor is: a machine with a keyboard of
+            // its own -- a laptop -- is copied on directly while the cursor
+            // shared by the desk is somewhere else, and refusing those left
+            // the person pasting whatever they had copied before.
             let settled_here = self
                 .here_since
                 .is_some_and(|since| now.saturating_duration_since(since) > ARRIVAL_GRACE);
-            if settled_here {
+            let read_where_made = offer.entries.iter().any(|e| e.hash.is_some());
+            if settled_here && !read_where_made {
                 out.push(Output::Ignored { seq: offer.seq });
                 self.left_alone = Some((from, offer));
                 return;
