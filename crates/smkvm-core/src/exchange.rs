@@ -602,6 +602,30 @@ impl Exchange {
                     out,
                 );
             }
+            // A file list that names nothing here -- a browser offers a
+            // copied link that way, beside its text -- cannot be pasted as
+            // files anywhere, but the rest of the copy can. Read the next
+            // form instead, and leave the list out of the offer.
+            Err(ClipError::OwnerRefused | ClipError::Stale)
+                if probe.format == ClipFormat::Uris
+                    && probe.formats.iter().any(|f| *f != ClipFormat::Uris) =>
+            {
+                let formats: Vec<ClipFormat> = probe
+                    .formats
+                    .into_iter()
+                    .filter(|f| *f != ClipFormat::Uris)
+                    .collect();
+                let format = probe_format(&formats).expect("something other than a list");
+                self.probe = Some(Probe {
+                    seq: probe.seq,
+                    formats,
+                    format: format.clone(),
+                });
+                out.push(Output::ReadLocal {
+                    seq: probe.seq,
+                    format,
+                });
+            }
             // Refused, or nothing there: not announced. A promise left
             // behind by a process that has gone answers every read with
             // nothing, and a restarted daemon took that for a copy and

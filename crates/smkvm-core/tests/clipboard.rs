@@ -1338,3 +1338,34 @@ fn a_file_copied_again_after_it_changed_is_a_new_copy_whatever_its_path_says() {
     let second = desk.exchange(A).local_offer().expect("announced");
     assert_ne!(first, second, "the edited file is a new copy");
 }
+
+#[test]
+fn a_link_copied_in_a_browser_still_goes_as_its_text() {
+    // A browser copying a link offers it as a URI list beside the text. The
+    // list names nothing on this machine, so it cannot be read as files --
+    // and that must not keep the text from going.
+    let mut desk = Desk::new();
+    desk.contents.push((
+        dev(A),
+        ClipFormat::Text,
+        b"https://example.org/page".to_vec(),
+    ));
+    desk.now += Duration::from_secs(2);
+    desk.feed(
+        A,
+        Input::LocalChanged(vec![ClipFormat::Uris, ClipFormat::Text]),
+    );
+
+    let seq = desk.exchange(A).local_offer().expect("the text went");
+    assert_eq!(desk.local(A).unreadable, 0);
+    assert_eq!(desk.held(B), seq);
+    assert_eq!(
+        desk.local(B).offered.last().map(|(_, f)| f.clone()),
+        Some(vec![ClipFormat::Text]),
+        "without the list nobody could have pasted"
+    );
+    assert_eq!(
+        desk.paste(B, ClipFormat::Text),
+        Ok(b"https://example.org/page".to_vec())
+    );
+}
