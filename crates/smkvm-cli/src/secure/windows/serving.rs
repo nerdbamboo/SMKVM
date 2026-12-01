@@ -242,7 +242,14 @@ impl Fetch for AskTheService {
             }
             Ok(Err(e)) => {
                 self.asked.lock().expect("not poisoned").remove(&id);
-                Err(smkvm_clipboard::ClipboardError::Display(e))
+                // Across the pipe the error is text; a copy that can no
+                // longer be had keeps its own words, so it is known again.
+                let gone = smkvm_clipboard::ClipboardError::Gone.to_string();
+                if e.contains(&gone) {
+                    Err(smkvm_clipboard::ClipboardError::Gone)
+                } else {
+                    Err(smkvm_clipboard::ClipboardError::Display(e))
+                }
             }
             // Given up on, deliberately and early. The question is left
             // outstanding: whatever comes back goes into `ready`, and

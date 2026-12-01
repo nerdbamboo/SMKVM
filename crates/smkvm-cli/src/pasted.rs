@@ -151,16 +151,17 @@ pub fn sweep(log: &Path, root: &Path, now: SystemTime, keep: Duration) -> std::i
     let cutoff = secs(now).saturating_sub(keep.as_secs());
     // The latest record of each path decides: a file handed to another
     // paste is written down again then, and is kept from that day.
-    let mut latest: Vec<Landed> = Vec::new();
+    let mut latest: std::collections::HashMap<PathBuf, Landed> = std::collections::HashMap::new();
     for landed in text.lines().filter_map(Landed::parse) {
-        match latest.iter_mut().find(|l| l.path == landed.path) {
-            Some(known) if known.at <= landed.at => *known = landed,
-            Some(_) => {}
-            None => latest.push(landed),
+        match latest.get(&landed.path) {
+            Some(known) if known.at > landed.at => {}
+            _ => {
+                latest.insert(landed.path.clone(), landed);
+            }
         }
     }
     let (due, waiting): (Vec<Landed>, Vec<Landed>) =
-        latest.into_iter().partition(|l| l.at <= cutoff);
+        latest.into_values().partition(|l| l.at <= cutoff);
 
     let mut swept = Swept::default();
     for file in due.iter().filter(|l| !l.folder) {

@@ -170,6 +170,11 @@ pub enum Rendered {
     NoState,
     /// The contents could not be got in time.
     CouldNotFetch(String),
+    /// The contents can no longer be had from anywhere. Nothing is handed
+    /// over for this one format, and the promise is not made again:
+    /// making it again would empty the clipboard of the forms already
+    /// handed over and kept, for something no attempt can bring back.
+    Gone(String),
     /// They arrived, but too late to be worth handing over.
     TooLate(u64),
     /// They were there and the system would not take them.
@@ -189,6 +194,7 @@ impl Rendered {
                 true
             }
             Rendered::Served(_)
+            | Rendered::Gone(_)
             | Rendered::NothingOffered
             | Rendered::NotOurFormat
             | Rendered::NoState => false,
@@ -209,6 +215,9 @@ impl Rendered {
             }
             Rendered::NoState => "this thread holds no clipboard state at all".into(),
             Rendered::CouldNotFetch(why) => format!("could not get the contents: {why}"),
+            Rendered::Gone(why) => {
+                format!("the contents can no longer be had ({why}), so this form stays empty")
+            }
             Rendered::TooLate(ms) => {
                 format!("the contents took {ms} ms, too late to hand over")
             }
@@ -367,6 +376,10 @@ pub enum ClipboardError {
     NothingUsable,
     #[error("display server: {0}")]
     Display(String),
+    /// The copy can no longer be had from anywhere: replaced, or its
+    /// machine gone. Unlike a fetch that failed, trying again cannot help.
+    #[error("that copy is no longer to be had from the machine it came from")]
+    Gone,
     #[error("{0} is not available on this platform")]
     Unsupported(&'static str),
 }
@@ -481,6 +494,10 @@ mod rendered_tests {
         // those were never promised. Renewing for them would re-take
         // the clipboard on every paste, for ever.
         assert!(!Rendered::NotOurFormat.needs_renewing());
+        assert!(
+            !Rendered::Gone("its machine went away".into()).needs_renewing(),
+            "renewing would empty the forms already handed over, for nothing"
+        );
         assert!(!Rendered::NothingOffered.needs_renewing());
         assert!(!Rendered::NoState.needs_renewing());
     }

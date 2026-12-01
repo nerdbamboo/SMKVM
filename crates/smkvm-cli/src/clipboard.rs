@@ -133,6 +133,8 @@ impl Fetch for RemoteFetch {
             .map_err(|_| ClipboardError::Display("the daemon has stopped".into()))?;
         let bytes = match answer.recv_timeout(FETCH_PATIENCE) {
             Ok(Ok(bytes)) => bytes,
+            // Replaced, or its machine gone: no attempt can bring it back.
+            Ok(Err(ClipError::Stale)) => return Err(ClipboardError::Gone),
             Ok(Err(why)) => return Err(ClipboardError::Display(describe(&why))),
             Err(_) => {
                 return Err(ClipboardError::Display(
@@ -184,7 +186,7 @@ fn describe(why: &ClipError) -> String {
 /// failures arrive as text, so the owner's refusal is recognised by its words.
 fn from_backend(e: ClipboardError) -> ClipError {
     match e {
-        ClipboardError::NothingUsable => ClipError::Stale,
+        ClipboardError::NothingUsable | ClipboardError::Gone => ClipError::Stale,
         ClipboardError::Refused(_) | ClipboardError::Unsupported(_) => ClipError::OwnerRefused,
         ClipboardError::Display(said)
             if said.contains("would not hand over")
@@ -402,32 +404,63 @@ impl Sharing {
     /// Delete the files fetched for pastes that have been kept long enough
     /// and are untouched; see [`pasted`].
     fn sweep_pasted(&mut self) {
-        if self
+        self.look_after_pasted(Vec::new());
+    }
+
+    /// Write down `entries` just landed for a paste, if any, and sweep what
+    /// is due, at most hourly -- both off the loop, which carries the
+    /// person's input: a folder of thousands of files is thousands of lines
+    /// to read and as many deletions.
+    fn look_after_pasted(&mut self, entries: Vec<(PathBuf, bool)>) {
+        let sweep = !self
             .swept_at
-            .is_some_and(|at| at.elapsed() < Duration::from_secs(60 * 60))
-        {
+            .is_some_and(|at| at.elapsed() < Duration::from_secs(60 * 60));
+        if sweep {
+            self.swept_at = Some(Instant::now());
+        }
+        if entries.is_empty() && !sweep {
             return;
         }
-        self.swept_at = Some(Instant::now());
-        match pasted::sweep(
-            &self.pasted_log,
-            &self.files.directory,
-            std::time::SystemTime::now(),
-            pasted::KEEP,
-        ) {
-            Ok(swept) if swept.removed > 0 || swept.kept > 0 => info!(
-                removed = swept.removed,
-                bytes = swept.bytes,
-                kept_changed = swept.kept,
-                days = pasted::KEEP.as_secs() / 86_400,
-                "files fetched for pastes that long ago were deleted; any changed since were \
-                 left where they are"
-            ),
-            Ok(_) => {}
-            Err(e) => warn!(
-                log = %self.pasted_log.display(),
-                "could not look after the files fetched for pastes: {e}"
-            ),
+        let log = self.pasted_log.clone();
+        let root = self.files.directory.clone();
+        let started = std::thread::Builder::new()
+            .name("smkvm-pasted-files".into())
+            .spawn(move || {
+                // One at a time: a sweep rewrites the record whole, and a
+                // line appended while it does would be lost.
+                static ONE_AT_A_TIME: Mutex<()> = Mutex::new(());
+                let _turn = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+                let now = std::time::SystemTime::now();
+                if !entries.is_empty() {
+                    if let Err(e) = pasted::record(&log, &entries, now) {
+                        warn!(
+                            log = %log.display(),
+                            "could not write down the files fetched for a paste, so they will \
+                             not be deleted in time: {e}"
+                        );
+                    }
+                }
+                if !sweep {
+                    return;
+                }
+                match pasted::sweep(&log, &root, now, pasted::KEEP) {
+                    Ok(swept) if swept.removed > 0 || swept.kept > 0 => info!(
+                        removed = swept.removed,
+                        bytes = swept.bytes,
+                        kept_changed = swept.kept,
+                        days = pasted::KEEP.as_secs() / 86_400,
+                        "files fetched for pastes that long ago were deleted; any changed since \
+                         were left where they are"
+                    ),
+                    Ok(_) => {}
+                    Err(e) => warn!(
+                        log = %log.display(),
+                        "could not look after the files fetched for pastes: {e}"
+                    ),
+                }
+            });
+        if let Err(e) = started {
+            warn!("could not start looking after the files fetched for pastes: {e}");
         }
     }
 
@@ -906,11 +939,11 @@ impl Sharing {
         // under the manifest they already have. A new entry each time pushed
         // out the one an offer already made points at, and a paste of it
         // was then told the files were no longer on offer.
-        if let Some(known) = self
-            .offered
-            .iter()
-            .find(|o| o.offer.files == offered.offer.files && o.paths == offered.paths)
-        {
+        if let Some(known) = self.offered.iter().find(|o| {
+            o.offer.files == offered.offer.files
+                && o.paths == offered.paths
+                && o.modified == offered.modified
+        }) {
             return smkvm_proto::encode_bare(&known.offer).map_err(|_| ClipError::OwnerRefused);
         }
         info!(
@@ -1017,13 +1050,8 @@ impl Sharing {
                 );
                 let _ = reply.send(Ok(uri_list(&earlier.top_level)));
                 // Wanted again, so kept from now.
-                if let Err(e) = pasted::record(
-                    &self.pasted_log,
-                    &earlier.entries,
-                    std::time::SystemTime::now(),
-                ) {
-                    warn!("could not write down the files handed to this paste: {e}");
-                }
+                let entries = earlier.entries.clone();
+                self.look_after_pasted(entries);
                 return Vec::new();
             }
             // Asked for again while they are still on their way -- the
@@ -1264,13 +1292,6 @@ impl Sharing {
             .cloned()
             .zip(incoming.offer.files.iter().map(|f| f.is_dir))
             .collect();
-        if let Err(e) = pasted::record(&self.pasted_log, &entries, std::time::SystemTime::now()) {
-            warn!(
-                log = %self.pasted_log.display(),
-                "could not write down the files fetched for this paste, so they will not be \
-                 deleted in time: {e}"
-            );
-        }
         let files = incoming
             .landing
             .paths
@@ -1292,6 +1313,6 @@ impl Sharing {
         while self.pasted.len() > PASTES_KEPT {
             self.pasted.pop_front();
         }
-        self.sweep_pasted();
+        self.look_after_pasted(entries);
     }
 }

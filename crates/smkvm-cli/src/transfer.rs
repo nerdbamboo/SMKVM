@@ -26,6 +26,10 @@ pub struct Offered {
     /// One per entry, in the manifest's order. Directories have a path too,
     /// though nothing is ever read from them.
     pub paths: Vec<PathBuf>,
+    /// When each entry was last modified, as far as this machine can tell.
+    /// Kept here, not sent: it is what tells the same files from the same
+    /// names at the same sizes after an edit.
+    pub modified: Vec<Option<std::time::SystemTime>>,
 }
 
 /// Describe what was copied.
@@ -37,6 +41,7 @@ pub struct Offered {
 pub fn describe(id: TransferId, roots: &[PathBuf]) -> std::io::Result<Offered> {
     let mut files = Vec::new();
     let mut paths = Vec::new();
+    let mut modified = Vec::new();
     for root in roots {
         let name = root
             .file_name()
@@ -48,7 +53,7 @@ pub fn describe(id: TransferId, roots: &[PathBuf]) -> std::io::Result<Offered> {
                     format!("{} has no name to copy it under", root.display()),
                 )
             })?;
-        walk(root, &name, &mut files, &mut paths)?;
+        walk(root, &name, &mut files, &mut paths, &mut modified)?;
     }
     let total_bytes = files.iter().map(|f| f.bytes).sum();
     Ok(Offered {
@@ -58,6 +63,7 @@ pub fn describe(id: TransferId, roots: &[PathBuf]) -> std::io::Result<Offered> {
             total_bytes,
         },
         paths,
+        modified,
     })
 }
 
@@ -66,6 +72,7 @@ fn walk(
     relative: &str,
     files: &mut Vec<FileEntry>,
     paths: &mut Vec<PathBuf>,
+    modified: &mut Vec<Option<std::time::SystemTime>>,
 ) -> std::io::Result<()> {
     if files.len() >= MAX_ENTRIES {
         return Err(std::io::Error::new(
@@ -84,11 +91,18 @@ fn walk(
             is_dir: true,
         });
         paths.push(path.to_path_buf());
+        modified.push(None);
         let mut children: Vec<_> = fs::read_dir(path)?.collect::<Result<_, _>>()?;
         children.sort_by_key(|c| c.file_name());
         for child in children {
             let name = child.file_name().to_string_lossy().into_owned();
-            walk(&child.path(), &format!("{relative}/{name}"), files, paths)?;
+            walk(
+                &child.path(),
+                &format!("{relative}/{name}"),
+                files,
+                paths,
+                modified,
+            )?;
         }
         return Ok(());
     }
@@ -99,6 +113,7 @@ fn walk(
             is_dir: false,
         });
         paths.push(path.to_path_buf());
+        modified.push(meta.modified().ok());
     }
     Ok(())
 }

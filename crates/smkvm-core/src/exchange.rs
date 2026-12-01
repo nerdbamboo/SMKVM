@@ -423,14 +423,20 @@ impl Exchange {
 
     /// Whether this machine's clipboard already holds what was just read off
     /// it: `formats`, with `format` hashing to `seen`.
-    fn holds_already(&self, formats: &[ClipFormat], format: &ClipFormat, seen: &Digest) -> bool {
+    fn holds_already(
+        &self,
+        formats: &[ClipFormat],
+        format: &ClipFormat,
+        seen: &Digest,
+        here: &Digest,
+    ) -> bool {
         let within = |held: &[ClipFormat]| formats.iter().all(|f| held.contains(f));
         if let Some((_, local)) = &self.local {
             if within(local)
                 && self
                     .local_digest
                     .as_ref()
-                    .is_some_and(|(f, d)| f == format && d == seen)
+                    .is_some_and(|(f, d)| f == format && d == here)
             {
                 return true;
             }
@@ -588,7 +594,17 @@ impl Exchange {
         match result {
             Ok(bytes) => {
                 let seen = digest_of(&probe.format, &bytes);
-                if self.holds_already(&probe.formats, &probe.format, &seen) {
+                // Against its own last copy a machine compares exactly what it
+                // read. For a file list that is the manifest itself, which the
+                // machine keeps the same only while the files are untouched
+                // since -- the hash that travels cannot see an edit that kept
+                // a file's size.
+                let here = if probe.format == ClipFormat::Uris {
+                    digest(&bytes)
+                } else {
+                    seen
+                };
+                if self.holds_already(&probe.formats, &probe.format, &seen, &here) {
                     out.push(Output::Unchanged {
                         formats: probe.formats,
                     });
@@ -598,7 +614,7 @@ impl Exchange {
                 self.commit_local(
                     Some(probe.seq),
                     probe.formats,
-                    Some((probe.format, seen, keep)),
+                    Some((probe.format, seen, here, keep)),
                     out,
                 );
             }
@@ -652,7 +668,7 @@ impl Exchange {
         &mut self,
         seq: Option<ClipSeq>,
         formats: Vec<ClipFormat>,
-        read: Option<(ClipFormat, Digest, Option<Vec<u8>>)>,
+        read: Option<(ClipFormat, Digest, Digest, Option<Vec<u8>>)>,
         out: &mut Vec<Output>,
     ) -> ClipSeq {
         // A copy made since supersedes one still being read.
@@ -676,9 +692,9 @@ impl Exchange {
         });
         self.local = Some((seq, formats.clone()));
         let mut hashes = Vec::new();
-        if let Some((format, seen, bytes)) = read {
+        if let Some((format, seen, here, bytes)) = read {
             hashes.push((format.clone(), seen));
-            self.local_digest = Some((format.clone(), seen));
+            self.local_digest = Some((format.clone(), here));
             // Already read, so the first paste anywhere need not read again.
             if let Some(bytes) = bytes {
                 self.cache.insert((seq, format), bytes);

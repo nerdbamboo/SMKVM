@@ -833,6 +833,7 @@ fn render(format_id: u32) -> Rendered {
                     state.cache.insert(wanted.clone(), bytes.clone());
                     bytes
                 }
+                Err(e @ ClipboardError::Gone) => return Rendered::Gone(e.to_string()),
                 Err(e) => return Rendered::CouldNotFetch(e.to_string()),
             },
         };
@@ -1453,6 +1454,9 @@ impl Drop for Returning {
 /// before, with nothing said and nothing tried again, so a paste here gave
 /// the previous copy.
 fn take_or_try_again(window: HWND, asked_by: &str) {
+    // Where the clipboard stood before waiting to open it: a copy made here
+    // while waiting is newer than the far one, and must win.
+    let before = sequence_number();
     match take_clipboard(window, asked_by) {
         Ok(()) => stop_trying(window),
         Err(e) => {
@@ -1462,9 +1466,9 @@ fn take_or_try_again(window: HWND, asked_by: &str) {
                     return false;
                 };
                 state.retaking_since.get_or_insert(Instant::now());
-                // Where the clipboard stood when this copy could not go on
-                // it: anything copied here after this is newer, and wins.
-                state.retaking_at = sequence_number();
+                // Where the clipboard stood when this copy came to be placed:
+                // anything copied here after that is newer, and wins.
+                state.retaking_at = before;
                 !std::mem::replace(&mut state.retaking_said, true)
             });
             if first {

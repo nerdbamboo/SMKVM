@@ -391,7 +391,14 @@ impl Read for X11Clipboard {
         for target in targets {
             match self.convert(target) {
                 Ok(bytes) => return Ok(bytes),
-                Err(e) => last = Some(e),
+                Err(e) => {
+                    // An owner that did not answer in time is the failure
+                    // worth reporting: refusing a name it never offered,
+                    // afterwards, says nothing about whether the copy is real.
+                    if !matches!(last, Some(ClipboardError::Display(_))) {
+                        last = Some(e);
+                    }
+                }
             }
         }
         Err(last.unwrap_or(ClipboardError::Refused(format.clone())))

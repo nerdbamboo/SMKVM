@@ -1070,8 +1070,8 @@ fn a_copy_that_cannot_be_read_is_not_announced() {
 #[test]
 fn one_file_copy_put_on_the_clipboard_twice_is_announced_once() {
     // Explorer sets one file copy on the clipboard twice, a second apart.
-    // The manifest read each time carries a fresh transfer number, so it is
-    // the files it names that are compared.
+    // The machine gives untouched files the manifest they already have, so
+    // the second read is the same manifest.
     fn manifest(counter: u64) -> Vec<u8> {
         smkvm_proto::encode_bare(&smkvm_proto::FileOffer {
             id: smkvm_proto::TransferId {
@@ -1090,7 +1090,7 @@ fn one_file_copy_put_on_the_clipboard_twice_is_announced_once() {
     let mut desk = Desk::new();
     desk.copy(A, vec![(ClipFormat::Uris, manifest(1))]);
     let seq = desk.exchange(A).local_offer().expect("announced");
-    desk.copy(A, vec![(ClipFormat::Uris, manifest(2))]);
+    desk.copy(A, vec![(ClipFormat::Uris, manifest(1))]);
 
     assert_eq!(desk.exchange(A).local_offer(), Some(seq), "once");
     assert_eq!(desk.local(A).unchanged, 1);
@@ -1368,4 +1368,65 @@ fn a_link_copied_in_a_browser_still_goes_as_its_text() {
         desk.paste(B, ClipFormat::Text),
         Ok(b"https://example.org/page".to_vec())
     );
+}
+
+#[test]
+fn a_file_edited_without_changing_its_size_is_a_new_copy_when_copied_again() {
+    // The machine that copied gives the same files the same manifest only
+    // while they are untouched; an edit that kept the size gets a new one.
+    // Against its own last copy it compares the manifest itself.
+    fn manifest(counter: u64) -> Vec<u8> {
+        smkvm_proto::encode_bare(&smkvm_proto::FileOffer {
+            id: smkvm_proto::TransferId {
+                device: dev(A),
+                counter,
+            },
+            files: vec![smkvm_proto::FileEntry {
+                path: "report.txt".into(),
+                bytes: 100,
+                is_dir: false,
+            }],
+            total_bytes: 100,
+        })
+        .expect("encodes")
+    }
+    let mut desk = Desk::new();
+    desk.copy(A, vec![(ClipFormat::Uris, manifest(1))]);
+    let first = desk.exchange(A).local_offer().expect("announced");
+    desk.copy(A, vec![(ClipFormat::Uris, manifest(1))]);
+    assert_eq!(
+        desk.exchange(A).local_offer(),
+        Some(first),
+        "the same manifest"
+    );
+    desk.copy(A, vec![(ClipFormat::Uris, manifest(2))]);
+    assert_ne!(desk.exchange(A).local_offer(), Some(first), "edited since");
+}
+
+#[test]
+fn another_machine_putting_back_the_files_it_received_is_not_a_copy() {
+    // On the machine that received them the list reads as a manifest of its
+    // own, under its own number; the names and sizes are what it shares with
+    // the hash that came with the offer.
+    fn manifest(device: u8, counter: u64) -> Vec<u8> {
+        smkvm_proto::encode_bare(&smkvm_proto::FileOffer {
+            id: smkvm_proto::TransferId {
+                device: dev(device),
+                counter,
+            },
+            files: vec![smkvm_proto::FileEntry {
+                path: "talk.m4a".into(),
+                bytes: 6_745_269,
+                is_dir: false,
+            }],
+            total_bytes: 6_745_269,
+        })
+        .expect("encodes")
+    }
+    let mut desk = Desk::new();
+    desk.copy(A, vec![(ClipFormat::Uris, manifest(A, 1))]);
+    let seq = desk.held(B);
+    desk.copy(B, vec![(ClipFormat::Uris, manifest(B, 77))]);
+    assert_eq!(desk.exchange(B).local_offer(), None);
+    assert_eq!(desk.held(B), seq);
 }
