@@ -164,12 +164,40 @@ struct Probe {
 }
 
 /// Which format to read to tell a copy from the same contents again: the
-/// cheapest one that says what was copied. A file list is left out, because
-/// what is compared for it is a manifest made afresh on every read.
+/// cheapest one that says what was copied.
 fn probe_format(formats: &[ClipFormat]) -> Option<ClipFormat> {
-    [ClipFormat::Text, ClipFormat::Html, ClipFormat::Png]
-        .into_iter()
-        .find(|f| formats.contains(f))
+    [
+        ClipFormat::Text,
+        ClipFormat::Html,
+        ClipFormat::Png,
+        ClipFormat::Uris,
+    ]
+    .into_iter()
+    .find(|f| formats.contains(f))
+}
+
+/// The hash that stands for `bytes` of `format`.
+///
+/// A file list travels as a manifest, and a manifest is made afresh on every
+/// read, under a new transfer number. What identifies the copy is the files
+/// it names -- their names, sizes and which are folders -- so that is what
+/// is hashed. Explorer puts one file copy on the clipboard twice, a second
+/// or so apart; hashing the number too made those two copies, and the
+/// machines that took both fetched the files twice.
+fn digest_of(format: &ClipFormat, bytes: &[u8]) -> Digest {
+    if *format == ClipFormat::Uris {
+        if let Ok(offer) = smkvm_proto::decode::<smkvm_proto::FileOffer>(bytes) {
+            let mut hasher = blake3::Hasher::new();
+            for file in &offer.files {
+                hasher.update(&(file.path.len() as u64).to_le_bytes());
+                hasher.update(file.path.as_bytes());
+                hasher.update(&file.bytes.to_le_bytes());
+                hasher.update(&[u8::from(file.is_dir)]);
+            }
+            return hasher.finalize().into();
+        }
+    }
+    digest(bytes)
 }
 
 /// Contents on their way from another machine.
@@ -344,7 +372,7 @@ impl Exchange {
         }
         self.cache
             .get(&(held.seq, format.clone()))
-            .map(|bytes| digest(bytes))
+            .map(|bytes| digest_of(format, bytes))
     }
 
     /// Whether this machine's clipboard already holds what was just read off
@@ -494,7 +522,7 @@ impl Exchange {
         }
         match result {
             Ok(bytes) => {
-                let seen = digest(&bytes);
+                let seen = digest_of(&probe.format, &bytes);
                 if self.holds_already(&probe.formats, &probe.format, &seen) {
                     out.push(Output::Unchanged {
                         formats: probe.formats,

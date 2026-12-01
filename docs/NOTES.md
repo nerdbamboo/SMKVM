@@ -241,14 +241,6 @@ say what each one was. What remains:
   pid from `status.toml` stops it properly.
 - **Log lines print `DeviceId` as thirty-two decimal bytes.** Hex, or the
   machine's name, would make the clipboard lines readable.
-- **A file copy made on a machine's own keyboard is left alone elsewhere
-  while the desk's cursor is there.** Text, HTML and images are read and
-  hashed where they are copied, and a hashed copy is taken wherever the
-  cursor is. A file list is not read before it is announced -- what would
-  be read is a manifest, made afresh each time -- so it carries no hash and
-  falls under the old rule: a machine the cursor has been on for two seconds
-  leaves it alone. Moving the cursor to the machine that made it and back
-  is enough; reading the list at copy time would end it.
 - **Screens nobody placed follow a fixed one only on a machine that has
   one.** A screen placed by hand or by the configuration is fixed; the rest
   are placed by `Layout::auto_place`. On a machine with a fixed screen here,

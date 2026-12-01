@@ -604,13 +604,13 @@ fn files_carried_here_are_taken_though_their_offer_came_late() {
     // than the grace. The drag notice says the person carried it here.
     let mut desk = Desk::new();
     desk.feed(A, Input::CursorHere(true));
-    desk.copy_after(
-        B,
-        Duration::from_secs(3),
-        vec![(ClipFormat::Uris, b"manifest".to_vec())],
-    );
+    // A drag's files are announced without being read first, so the offer
+    // carries no hash and falls under the rule for unread copies.
+    desk.phantom_after(B, Duration::from_secs(3), vec![ClipFormat::Uris]);
     let seq = desk.exchange(B).local_offer().expect("B offers the files");
     assert_eq!(desk.local(A).ignored, vec![seq]);
+    desk.contents
+        .push((dev(B), ClipFormat::Uris, b"manifest".to_vec()));
 
     desk.feed(A, Input::Carried(seq));
     assert_eq!(desk.held(A), seq);
@@ -1024,16 +1024,42 @@ fn a_copy_that_cannot_be_read_is_still_announced() {
 }
 
 #[test]
-fn a_copy_of_files_is_announced_without_being_read_first() {
-    // What would be compared for files is a manifest made afresh on every
-    // read, so there is nothing to gain by reading it.
+fn one_file_copy_put_on_the_clipboard_twice_is_announced_once() {
+    // Explorer sets one file copy on the clipboard twice, a second apart.
+    // The manifest read each time carries a fresh transfer number, so it is
+    // the files it names that are compared.
+    fn manifest(counter: u64) -> Vec<u8> {
+        smkvm_proto::encode_bare(&smkvm_proto::FileOffer {
+            id: smkvm_proto::TransferId {
+                device: dev(A),
+                counter,
+            },
+            files: vec![smkvm_proto::FileEntry {
+                path: "talk.m4a".into(),
+                bytes: 6_745_269,
+                is_dir: false,
+            }],
+            total_bytes: 6_745_269,
+        })
+        .expect("encodes")
+    }
     let mut desk = Desk::new();
-    desk.now += Duration::from_secs(2);
-    let before = desk.local(A).reads.len();
-    desk.feed_quietly(A, Input::LocalChanged(vec![ClipFormat::Uris]));
-    assert_eq!(desk.local(A).reads.len(), before, "nothing read");
-    desk.settle();
-    assert!(desk.exchange(A).local_offer().is_some());
+    desk.copy(A, vec![(ClipFormat::Uris, manifest(1))]);
+    let seq = desk.exchange(A).local_offer().expect("announced");
+    desk.copy(A, vec![(ClipFormat::Uris, manifest(2))]);
+
+    assert_eq!(desk.exchange(A).local_offer(), Some(seq), "once");
+    assert_eq!(desk.local(A).unchanged, 1);
+    assert_eq!(desk.local(B).offered.len(), 1);
+
+    // Different files are a different copy.
+    let mut other = smkvm_proto::decode::<smkvm_proto::FileOffer>(&manifest(3)).unwrap();
+    other.files[0].bytes += 1;
+    desk.copy(
+        A,
+        vec![(ClipFormat::Uris, smkvm_proto::encode_bare(&other).unwrap())],
+    );
+    assert_ne!(desk.exchange(A).local_offer(), Some(seq));
 }
 
 #[test]
