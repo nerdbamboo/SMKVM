@@ -3,6 +3,7 @@
 mod client;
 mod clipboard;
 mod hello;
+mod pasted;
 mod platform;
 mod secure;
 mod server;

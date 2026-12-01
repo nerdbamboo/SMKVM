@@ -34,7 +34,15 @@ use smkvm_proto::{Bulk, ClipError, ClipFormat, ClipSeq, FileOffer, Role, Transfe
 use tokio::sync::mpsc;
 use tracing::{debug, info, warn};
 
+use crate::pasted;
 use crate::transfer::{self as disk, Arriving, Landing, Offered};
+
+/// How many earlier pastes of files are remembered, so the same copy pasted
+/// again is handed the files already here rather than fetched again.
+const PASTES_KEPT: usize = 8;
+
+/// The record of files fetched for pastes, in this machine's state directory.
+const PASTED_LOG: &str = "pasted-files.tsv";
 
 /// How long a paste waits for the far machine before giving up.
 ///
@@ -201,7 +209,28 @@ struct Incoming {
     index: usize,
     current: Option<Arriving>,
     delivery: Delivery,
+    /// More pastes of these same files, asked for while they were arriving:
+    /// they get the same answer when they have.
+    also: Vec<std::sync::mpsc::Sender<Result<Vec<u8>, String>>>,
     started: Instant,
+}
+
+/// Files that landed for a paste, so another paste of the same copy can be
+/// given them without fetching them again.
+struct Pasted {
+    id: TransferId,
+    top_level: Vec<PathBuf>,
+    /// Every file, with the size it landed at.
+    files: Vec<(PathBuf, u64)>,
+}
+
+impl Pasted {
+    /// Still there, every one, at the size it arrived.
+    fn intact(&self) -> bool {
+        self.files.iter().all(|(path, bytes)| {
+            std::fs::symlink_metadata(path).is_ok_and(|m| m.is_file() && m.len() == *bytes)
+        }) && self.top_level.iter().all(|p| p.exists())
+    }
 }
 
 /// Hands over exactly what it was made with. For files that have landed from
@@ -249,6 +278,10 @@ pub struct Sharing {
     pending_drop: Option<ClipSeq>,
     /// Files that have just landed from a drop, for the daemon to take.
     landed: Option<Vec<PathBuf>>,
+    /// Files that landed for recent pastes, newest last.
+    pasted: VecDeque<Pasted>,
+    /// Where the files landed for pastes are written down until they go.
+    pasted_log: PathBuf,
 }
 
 impl Sharing {
@@ -295,7 +328,7 @@ impl Sharing {
             info!("no clipboard on this machine; copies elsewhere are still carried between the others");
         }
 
-        Sharing {
+        let sharing = Sharing {
             me,
             role,
             exchange,
@@ -319,6 +352,35 @@ impl Sharing {
             drop_tickets: HashSet::new(),
             pending_drop: None,
             landed: None,
+            pasted: VecDeque::new(),
+            pasted_log: smkvm_config::paths::state_dir().join(PASTED_LOG),
+        };
+        sharing.sweep_pasted();
+        sharing
+    }
+
+    /// Delete the files fetched for pastes that have been kept long enough
+    /// and are untouched; see [`pasted`].
+    fn sweep_pasted(&self) {
+        match pasted::sweep(
+            &self.pasted_log,
+            &self.files.directory,
+            std::time::SystemTime::now(),
+            pasted::KEEP,
+        ) {
+            Ok(swept) if swept.removed > 0 || swept.kept > 0 => info!(
+                removed = swept.removed,
+                bytes = swept.bytes,
+                kept_changed = swept.kept,
+                days = pasted::KEEP.as_secs() / 86_400,
+                "files fetched for pastes that long ago were deleted; any changed since were \
+                 left where they are"
+            ),
+            Ok(_) => {}
+            Err(e) => warn!(
+                log = %self.pasted_log.display(),
+                "could not look after the files fetched for pastes: {e}"
+            ),
         }
     }
 
@@ -837,6 +899,44 @@ impl Sharing {
             refuse(delivery, "file transfer is turned off here".into());
             return Vec::new();
         }
+        if let Delivery::Paste(reply) = delivery {
+            // The same copy pasted again: these files are here already.
+            if let Some(earlier) = self
+                .pasted
+                .iter()
+                .rev()
+                .find(|p| p.id == offer.id && p.intact())
+            {
+                info!(
+                    files = offer.files.len(),
+                    "pasting files already fetched for an earlier paste of the same copy"
+                );
+                let _ = reply.send(Ok(uri_list(&earlier.top_level)));
+                return Vec::new();
+            }
+            // Asked for again while they are still on their way -- the
+            // desktop reading a new clipboard at once, and then the person
+            // pasting -- so this paste waits for the same files.
+            if let Some(incoming) = self.incoming.as_mut().filter(|i| i.id == offer.id) {
+                info!(
+                    files = offer.files.len(),
+                    "these files are already on their way here; this paste gets them too"
+                );
+                incoming.also.push(reply);
+                return Vec::new();
+            }
+            return self.begin_pull_new(offer, Delivery::Paste(reply));
+        }
+        self.begin_pull_new(offer, delivery)
+    }
+
+    fn begin_pull_new(&mut self, offer: FileOffer, delivery: Delivery) -> Vec<(DeviceId, Bulk)> {
+        let refuse = |delivery: Delivery, why: String| {
+            warn!("{why}");
+            if let Delivery::Paste(reply) = delivery {
+                let _ = reply.send(Err(why));
+            }
+        };
         if self.incoming.is_some() {
             refuse(
                 delivery,
@@ -888,6 +988,7 @@ impl Sharing {
             offer,
             landing,
             index: 0,
+            also: Vec::new(),
             current: None,
             delivery,
             started: Instant::now(),
@@ -950,6 +1051,12 @@ impl Sharing {
             "the files have all arrived"
         );
         let list = uri_list(&incoming.landing.top_level);
+        for reply in &incoming.also {
+            let _ = reply.send(Ok(list.clone()));
+        }
+        if matches!(incoming.delivery, Delivery::Paste(_)) {
+            self.remember_pasted(&incoming);
+        }
         match incoming.delivery {
             Delivery::Paste(reply) => {
                 let _ = reply.send(Ok(list));
@@ -1026,9 +1133,48 @@ impl Sharing {
             if incoming.current.is_some() {
                 let _ = std::fs::remove_file(&incoming.landing.paths[incoming.index]);
             }
+            for reply in &incoming.also {
+                let _ = reply.send(result.clone());
+            }
             if let Delivery::Paste(reply) = incoming.delivery {
                 let _ = reply.send(result);
             }
         }
+    }
+
+    /// Files have landed for a paste: remember them for the next paste of
+    /// the same copy, and write them down so they go in their time.
+    fn remember_pasted(&mut self, incoming: &Incoming) {
+        let entries: Vec<(PathBuf, bool)> = incoming
+            .landing
+            .paths
+            .iter()
+            .cloned()
+            .zip(incoming.offer.files.iter().map(|f| f.is_dir))
+            .collect();
+        if let Err(e) = pasted::record(&self.pasted_log, &entries, std::time::SystemTime::now()) {
+            warn!(
+                log = %self.pasted_log.display(),
+                "could not write down the files fetched for this paste, so they will not be \
+                 deleted in time: {e}"
+            );
+        }
+        let files = incoming
+            .landing
+            .paths
+            .iter()
+            .zip(incoming.offer.files.iter())
+            .filter(|(_, f)| !f.is_dir)
+            .map(|(p, f)| (p.clone(), f.bytes))
+            .collect();
+        self.pasted.push_back(Pasted {
+            id: incoming.id,
+            top_level: incoming.landing.top_level.clone(),
+            files,
+        });
+        while self.pasted.len() > PASTES_KEPT {
+            self.pasted.pop_front();
+        }
+        self.sweep_pasted();
     }
 }
