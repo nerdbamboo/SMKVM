@@ -177,6 +177,14 @@ pub static NOTICED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUs
 
 /// The timer that lets a burst of change notices settle into one report.
 const SETTLE_TIMER: usize = 1;
+/// The timer that tries again to put the far machine's copy on the
+/// clipboard after the clipboard could not be opened.
+const RETAKE_TIMER: usize = 2;
+/// How often to try again. The clipboard is held open by somebody else for
+/// milliseconds at a time; a locked screen keeps it closed to this desktop
+/// for as long as it is locked, and the copy should be there the moment it
+/// is unlocked.
+const RETAKE_MS: u32 = 400;
 /// How long to wait for the burst to end. The steps of one copy are a few
 /// milliseconds apart; two copies by a person are never this close.
 const SETTLE_MS: u32 = 60;
@@ -429,6 +437,17 @@ fn what_the_data_object_offers() -> Result<Vec<(u32, String)>> {
 struct Opened;
 
 impl Opened {
+    /// One attempt, no waiting: for trying again on a timer, where waiting
+    /// would only hold up the window's other messages.
+    fn once(window: HWND) -> Result<Opened> {
+        // SAFETY: the handle, when given, is a window this crate made.
+        if unsafe { OpenClipboard(window) }.is_ok() {
+            Ok(Opened)
+        } else {
+            Err(ClipboardError::Busy)
+        }
+    }
+
     /// `window` is the owner, or the null handle for none.
     fn take(window: HWND) -> Result<Opened> {
         let deadline = Instant::now() + OPEN_PATIENCE;
@@ -721,6 +740,11 @@ struct State {
     /// apartment. Posting on this cannot wait: the channel is
     /// unbounded, and that is the point.
     asks: Sender<Ask>,
+    /// Since when the far machine's copy has been waiting for the
+    /// clipboard to open, while it is.
+    retaking_since: Option<Instant>,
+    /// Whether that wait has been said, so it is said once.
+    retaking_said: bool,
 }
 
 /// What the far machine has copied, and how many chances are left to
@@ -1216,13 +1240,7 @@ unsafe extern "system" fn window_proc(
         }
         WM_RENEW => {
             witness("promising the far machine's formats again");
-            if let Err(e) = take_clipboard(
-                window,
-                "renewing after a render that \
-                 could not be served",
-            ) {
-                tracing::warn!("could not promise the far machine's clipboard again: {e}");
-            }
+            take_or_try_again(window, "renewing after a render that could not be served");
             LRESULT(0)
         }
         WM_RENDERALLFORMATS => {
@@ -1308,7 +1326,15 @@ unsafe extern "system" fn window_proc(
             LRESULT(0)
         }
         WM_OFFER => {
-            let _ = take_clipboard(window, "a fresh announcement from the far machine");
+            take_or_try_again(window, "a fresh announcement from the far machine");
+            LRESULT(0)
+        }
+        WM_TIMER if wparam.0 == RETAKE_TIMER => {
+            // SAFETY: balanced against the SetTimer that started it.
+            unsafe {
+                let _ = KillTimer(window, RETAKE_TIMER);
+            }
+            try_again(window);
             LRESULT(0)
         }
         WM_RELEASE => {
@@ -1413,8 +1439,104 @@ impl Drop for Returning {
     }
 }
 
+/// Take the clipboard for the far machine's copy, and if it cannot be opened
+/// now, keep trying until it can, until something newer replaces the copy or
+/// until it is let go.
+///
+/// A failure here used to be dropped on the floor. The clipboard is opened
+/// by every program that copies or pastes and by the clipboard history after
+/// every change, and it cannot be opened at all from this desktop while the
+/// screen is locked. Each of those left this machine holding whatever it held
+/// before, with nothing said and nothing tried again, so a paste here gave
+/// the previous copy.
+fn take_or_try_again(window: HWND, asked_by: &str) {
+    match take_clipboard(window, asked_by) {
+        Ok(()) => stop_trying(window),
+        Err(e) => {
+            let first = STATE.with(|cell| {
+                let mut slot = cell.borrow_mut();
+                let Some(state) = slot.as_mut() else {
+                    return false;
+                };
+                state.retaking_since.get_or_insert(Instant::now());
+                !std::mem::replace(&mut state.retaking_said, true)
+            });
+            if first {
+                tracing::warn!(
+                    "could not put the far machine's copy on the clipboard here ({e}); it is \
+                     held open by something else, or the screen is locked. Trying again every \
+                     {RETAKE_MS} ms until it can be"
+                );
+            }
+            // SAFETY: a timer on this thread's own window; setting it again
+            // restarts it.
+            unsafe {
+                SetTimer(window, RETAKE_TIMER, RETAKE_MS, None);
+            }
+        }
+    }
+}
+
+/// One more attempt, if there is still something to put there.
+fn try_again(window: HWND) {
+    let wanted = STATE.with(|cell| {
+        cell.borrow()
+            .as_ref()
+            .is_some_and(|s| s.offer.is_some() && s.retaking_since.is_some())
+    });
+    if !wanted {
+        // Replaced by a copy made here, or let go: nothing left to place.
+        stop_trying(window);
+        return;
+    }
+    match take_clipboard_with(
+        window,
+        "trying again after the clipboard could not be opened",
+        Opened::once,
+    ) {
+        Ok(()) => stop_trying(window),
+        // SAFETY: as above.
+        Err(_) => unsafe {
+            SetTimer(window, RETAKE_TIMER, RETAKE_MS, None);
+        },
+    }
+}
+
+fn stop_trying(window: HWND) {
+    // SAFETY: killing a timer that may not exist is not an error worth acting
+    // on.
+    unsafe {
+        let _ = KillTimer(window, RETAKE_TIMER);
+    }
+    let waited = STATE.with(|cell| {
+        let mut slot = cell.borrow_mut();
+        let state = slot.as_mut()?;
+        state.retaking_said = false;
+        state.retaking_since.take()
+    });
+    if let Some(since) = waited {
+        tracing::info!(
+            waited_ms = since.elapsed().as_millis() as u64,
+            "the clipboard could be opened again{}",
+            if STATE.with(|c| c.borrow().as_ref().is_some_and(|s| s.offer.is_some())) {
+                ", and the far machine's copy is on it"
+            } else {
+                "; nothing was left to put there"
+            }
+        );
+    }
+}
+
 /// Take the clipboard, promising the offered formats without supplying them.
 fn take_clipboard(window: HWND, asked_by: &str) -> Result<()> {
+    take_clipboard_with(window, asked_by, Opened::take)
+}
+
+fn take_clipboard_with(
+    window: HWND,
+    asked_by: &str,
+    open: fn(HWND) -> Result<Opened>,
+) -> Result<()> {
     let (formats, offered) = STATE.with(|cell| {
         let slot = cell.borrow();
         let state = slot.as_ref();
@@ -1441,7 +1563,7 @@ fn take_clipboard(window: HWND, asked_by: &str) -> Result<()> {
         "taking the clipboard to promise {offered:?} ({asked_by})"
     ));
 
-    let _open = Opened::take(window)?;
+    let _open = open(window)?;
     // SAFETY: the clipboard is open and owned by this window.
     unsafe { EmptyClipboard() }.map_err(|_| last_error("clearing the clipboard"))?;
 
@@ -2038,6 +2160,8 @@ fn clipboard_thread(
             changes,
             offer: None,
             cache: HashMap::new(),
+            retaking_since: None,
+            retaking_said: false,
         });
     });
 
