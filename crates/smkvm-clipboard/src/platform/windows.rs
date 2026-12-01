@@ -745,6 +745,9 @@ struct State {
     retaking_since: Option<Instant>,
     /// Whether that wait has been said, so it is said once.
     retaking_said: bool,
+    /// The clipboard's sequence number when the wait began, or zero for
+    /// not known yet.
+    retaking_at: u32,
 }
 
 /// What the far machine has copied, and how many chances are left to
@@ -1459,6 +1462,9 @@ fn take_or_try_again(window: HWND, asked_by: &str) {
                     return false;
                 };
                 state.retaking_since.get_or_insert(Instant::now());
+                // Where the clipboard stood when this copy could not go on
+                // it: anything copied here after this is newer, and wins.
+                state.retaking_at = sequence_number();
                 !std::mem::replace(&mut state.retaking_said, true)
             });
             if first {
@@ -1485,6 +1491,37 @@ fn try_again(window: HWND) {
     });
     if !wanted {
         // Replaced by a copy made here, or let go: nothing left to place.
+        stop_trying(window);
+        return;
+    }
+    // Something copied on this machine since is newer than the far copy and
+    // stays. Where this window is not watching for copies -- under the
+    // service, where the reader does -- nothing else would have said so, and
+    // the next attempt would have replaced the person's copy. A locked
+    // screen reads as zero, which says nothing either way.
+    let now = sequence_number();
+    let copied_since = STATE.with(|cell| {
+        let mut slot = cell.borrow_mut();
+        let Some(state) = slot.as_mut() else {
+            return false;
+        };
+        if state.retaking_at == 0 {
+            state.retaking_at = now;
+            return false;
+        }
+        now != 0 && now != state.retaking_at
+    });
+    if copied_since {
+        STATE.with(|cell| {
+            if let Some(state) = cell.borrow_mut().as_mut() {
+                state.offer = None;
+                state.cache.clear();
+            }
+        });
+        tracing::info!(
+            "something was copied on this machine while the far machine's copy waited to go on \
+             the clipboard; that copy stays, and the far one is let go"
+        );
         stop_trying(window);
         return;
     }
@@ -2161,6 +2198,7 @@ fn clipboard_thread(
             cache: HashMap::new(),
             retaking_since: None,
             retaking_said: false,
+            retaking_at: 0,
         });
     });
 

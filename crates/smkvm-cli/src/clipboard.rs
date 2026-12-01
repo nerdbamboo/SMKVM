@@ -87,6 +87,10 @@ pub struct ReadDone {
     seq: ClipSeq,
     format: ClipFormat,
     result: Result<Vec<u8>, ClipError>,
+    /// For a file list read off the clipboard: the files it names, already
+    /// described -- walked off the loop, because a folder can be large and
+    /// the loop is the one carrying the person's input.
+    described: Option<Result<Offered, String>>,
 }
 
 /// What the clipboard side of the daemon noticed.
@@ -160,13 +164,25 @@ fn describe(why: &ClipError) -> String {
     }
 }
 
+/// What a failed read of this machine's clipboard means for whoever asked.
+///
+/// Two kinds, and the difference decides whether a copy is announced at all.
+/// Nothing there, or the owner answering with nothing -- what a promise left
+/// by a process that has gone does -- is `Stale` or `OwnerRefused`: nobody
+/// could paste it. Busy, or an owner slow to answer, is `Cancelled`: a real
+/// copy that could not be looked at just now. Under the service the reader's
+/// failures arrive as text, so the owner's refusal is recognised by its words.
 fn from_backend(e: ClipboardError) -> ClipError {
     match e {
         ClipboardError::NothingUsable => ClipError::Stale,
-        ClipboardError::Busy
-        | ClipboardError::Refused(_)
-        | ClipboardError::Display(_)
-        | ClipboardError::Unsupported(_) => ClipError::OwnerRefused,
+        ClipboardError::Refused(_) | ClipboardError::Unsupported(_) => ClipError::OwnerRefused,
+        ClipboardError::Display(said)
+            if said.contains("would not hand over")
+                || said.contains("in a form this can carry") =>
+        {
+            ClipError::OwnerRefused
+        }
+        ClipboardError::Busy | ClipboardError::Display(_) => ClipError::Cancelled,
     }
 }
 
@@ -223,15 +239,19 @@ struct Pasted {
     /// for something that has to be right.
     named: Vec<smkvm_proto::FileEntry>,
     top_level: Vec<PathBuf>,
-    /// Every file, with the size it landed at.
-    files: Vec<(PathBuf, u64)>,
+    /// Every entry as landed, with whether it is a folder: written down
+    /// again when handed to another paste.
+    entries: Vec<(PathBuf, bool)>,
+    /// Every file, with the size and modification time it landed with.
+    files: Vec<(PathBuf, u64, Option<std::time::SystemTime>)>,
 }
 
 impl Pasted {
-    /// Still there, every one, at the size it arrived.
+    /// Still there, every one, exactly as it arrived.
     fn intact(&self) -> bool {
-        self.files.iter().all(|(path, bytes)| {
-            std::fs::symlink_metadata(path).is_ok_and(|m| m.is_file() && m.len() == *bytes)
+        self.files.iter().all(|(path, bytes, modified)| {
+            std::fs::symlink_metadata(path)
+                .is_ok_and(|m| m.is_file() && m.len() == *bytes && m.modified().ok() == *modified)
         }) && self.top_level.iter().all(|p| p.exists())
     }
 }
@@ -285,6 +305,8 @@ pub struct Sharing {
     pasted: VecDeque<Pasted>,
     /// Where the files landed for pastes are written down until they go.
     pasted_log: PathBuf,
+    /// When that record was last swept; once an hour is plenty.
+    swept_at: Option<Instant>,
 }
 
 impl Sharing {
@@ -360,14 +382,23 @@ impl Sharing {
             landed: None,
             pasted: VecDeque::new(),
             pasted_log: smkvm_config::paths::state_dir().join(PASTED_LOG),
+            swept_at: None,
         };
+        let mut sharing = sharing;
         sharing.sweep_pasted();
         sharing
     }
 
     /// Delete the files fetched for pastes that have been kept long enough
     /// and are untouched; see [`pasted`].
-    fn sweep_pasted(&self) {
+    fn sweep_pasted(&mut self) {
+        if self
+            .swept_at
+            .is_some_and(|at| at.elapsed() < Duration::from_secs(60 * 60))
+        {
+            return;
+        }
+        self.swept_at = Some(Instant::now());
         match pasted::sweep(
             &self.pasted_log,
             &self.files.directory,
@@ -435,8 +466,16 @@ impl Sharing {
         let (seq, outputs) = self.exchange.announce(vec![ClipFormat::Uris], now);
         if let Some(seq) = seq {
             self.synthetic.insert(seq, bytes);
-            let oldest = seq.counter.saturating_sub(OFFERED_KEPT as u64);
-            self.synthetic.retain(|s, _| s.counter > oldest);
+            // The newest few by number, not those within a few numbers of
+            // this one: every copy noticed takes a number, announced or not.
+            while self.synthetic.len() > OFFERED_KEPT {
+                let oldest = *self
+                    .synthetic
+                    .keys()
+                    .min_by_key(|s| s.counter)
+                    .expect("not empty");
+                self.synthetic.remove(&oldest);
+            }
         }
         let sends = self.apply(outputs);
         (seq, sends)
@@ -556,12 +595,10 @@ impl Sharing {
             Happened::Read(read) => {
                 // A drag's manifest was made here and is already one; only a
                 // list read off the clipboard has to be turned into one.
-                let result =
-                    if read.format == ClipFormat::Uris && !self.synthetic.contains_key(&read.seq) {
-                        read.result.and_then(|bytes| self.manifest_for(&bytes))
-                    } else {
-                        read.result
-                    };
+                let result = match read.described {
+                    Some(described) => read.result.and_then(|_| self.manifest_for(described)),
+                    None => read.result,
+                };
                 Input::ReadDone {
                     seq: read.seq,
                     format: read.format,
@@ -770,6 +807,7 @@ impl Sharing {
                     seq,
                     format,
                     result: Ok(bytes.clone()),
+                    described: None,
                 });
                 return;
             }
@@ -781,11 +819,23 @@ impl Sharing {
                 seq,
                 format,
                 result: Err(ClipError::OwnerRefused),
+                described: None,
             });
             return;
         };
         let reader = live.read.clone();
         let done = self.reads_tx.clone();
+        // A file list is turned into a manifest under a number of its own,
+        // decided here, and the walk that describes it happens with the
+        // read, off the loop.
+        let describe_as = (format == ClipFormat::Uris).then(|| {
+            let id = TransferId {
+                device: self.me,
+                counter: self.next_transfer,
+            };
+            self.next_transfer += 1;
+            id
+        });
         tokio::task::spawn_blocking(move || {
             let read = || match reader.lock() {
                 Ok(mut reader) => reader.read(&format),
@@ -803,34 +853,48 @@ impl Sharing {
                     warn!(?format, "could not read the clipboard: {e}");
                     from_backend(e)
                 });
+            let described = describe_as.map(|id| {
+                let paths = match &result {
+                    Ok(bytes) => local_paths(bytes),
+                    Err(_) => Vec::new(),
+                };
+                if paths.is_empty() {
+                    return Err("the copied file list names nothing on this machine".to_string());
+                }
+                disk::describe(id, &paths)
+                    .map_err(|e| format!("could not describe the copied files: {e}"))
+            });
             let _ = done.blocking_send(ReadDone {
                 seq,
                 format,
                 result,
+                described,
             });
         });
     }
 
     /// Turn the list of paths an application copied here into the manifest
     /// the other machines are given, and remember where the files are.
-    fn manifest_for(&mut self, uri_list: &[u8]) -> Result<Vec<u8>, ClipError> {
-        let paths = local_paths(uri_list);
-        if paths.is_empty() {
-            warn!("the copied file list names nothing on this machine");
-            return Err(ClipError::OwnerRefused);
-        }
-        let id = TransferId {
-            device: self.me,
-            counter: self.next_transfer,
-        };
-        self.next_transfer += 1;
-        let offered = match disk::describe(id, &paths) {
+    fn manifest_for(&mut self, described: Result<Offered, String>) -> Result<Vec<u8>, ClipError> {
+        let offered = match described {
             Ok(offered) => offered,
-            Err(e) => {
-                warn!("could not describe the copied files: {e}");
+            Err(why) => {
+                warn!("{why}");
                 return Err(ClipError::OwnerRefused);
             }
         };
+        // The same files offered already -- the copy read again before it
+        // was announced, Explorer setting one copy twice -- are offered
+        // under the manifest they already have. A new entry each time pushed
+        // out the one an offer already made points at, and a paste of it
+        // was then told the files were no longer on offer.
+        if let Some(known) = self
+            .offered
+            .iter()
+            .find(|o| o.offer.files == offered.offer.files && o.paths == offered.paths)
+        {
+            return smkvm_proto::encode_bare(&known.offer).map_err(|_| ClipError::OwnerRefused);
+        }
         info!(
             files = offered.offer.files.len(),
             bytes = offered.offer.total_bytes,
@@ -934,6 +998,14 @@ impl Sharing {
                     "pasting files already fetched for an earlier paste of the same copy"
                 );
                 let _ = reply.send(Ok(uri_list(&earlier.top_level)));
+                // Wanted again, so kept from now.
+                if let Err(e) = pasted::record(
+                    &self.pasted_log,
+                    &earlier.entries,
+                    std::time::SystemTime::now(),
+                ) {
+                    warn!("could not write down the files handed to this paste: {e}");
+                }
                 return Vec::new();
             }
             // Asked for again while they are still on their way -- the
@@ -1187,11 +1259,15 @@ impl Sharing {
             .iter()
             .zip(incoming.offer.files.iter())
             .filter(|(_, f)| !f.is_dir)
-            .map(|(p, f)| (p.clone(), f.bytes))
+            .map(|(p, f)| {
+                let modified = std::fs::symlink_metadata(p).and_then(|m| m.modified()).ok();
+                (p.clone(), f.bytes, modified)
+            })
             .collect();
         self.pasted.push_back(Pasted {
             id: incoming.id,
             named: incoming.offer.files.clone(),
+            entries: entries.clone(),
             top_level: incoming.landing.top_level.clone(),
             files,
         });

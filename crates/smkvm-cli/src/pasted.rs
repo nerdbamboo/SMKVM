@@ -99,6 +99,16 @@ fn inside(root: &Path, path: &Path) -> bool {
         && path != root
 }
 
+/// Whether anything between `root` and `path` is a link: a folder that was
+/// landed here and then replaced by a link to somewhere else. What is under
+/// it is not what landed, whatever its name.
+fn through_a_link(root: &Path, path: &Path) -> bool {
+    path.ancestors()
+        .skip(1)
+        .take_while(|a| *a != root && a.starts_with(root))
+        .any(|a| fs::symlink_metadata(a).is_ok_and(|m| m.file_type().is_symlink()))
+}
+
 /// Write down what just landed for a paste: `paths` in the manifest's
 /// order, each with whether it is a folder.
 pub fn record(log: &Path, paths: &[(PathBuf, bool)], now: SystemTime) -> std::io::Result<()> {
@@ -139,14 +149,22 @@ pub fn sweep(log: &Path, root: &Path, now: SystemTime, keep: Duration) -> std::i
         Err(e) => return Err(e),
     };
     let cutoff = secs(now).saturating_sub(keep.as_secs());
-    let (due, waiting): (Vec<Landed>, Vec<Landed>) = text
-        .lines()
-        .filter_map(Landed::parse)
-        .partition(|l| l.at <= cutoff);
+    // The latest record of each path decides: a file handed to another
+    // paste is written down again then, and is kept from that day.
+    let mut latest: Vec<Landed> = Vec::new();
+    for landed in text.lines().filter_map(Landed::parse) {
+        match latest.iter_mut().find(|l| l.path == landed.path) {
+            Some(known) if known.at <= landed.at => *known = landed,
+            Some(_) => {}
+            None => latest.push(landed),
+        }
+    }
+    let (due, waiting): (Vec<Landed>, Vec<Landed>) =
+        latest.into_iter().partition(|l| l.at <= cutoff);
 
     let mut swept = Swept::default();
     for file in due.iter().filter(|l| !l.folder) {
-        if !inside(root, &file.path) {
+        if !inside(root, &file.path) || through_a_link(root, &file.path) {
             continue;
         }
         let Ok(meta) = fs::symlink_metadata(&file.path) else {
@@ -169,7 +187,7 @@ pub fn sweep(log: &Path, root: &Path, now: SystemTime, keep: Duration) -> std::i
     let mut folders: Vec<&Landed> = due.iter().filter(|l| l.folder).collect();
     folders.sort_by_key(|l| std::cmp::Reverse(l.path.components().count()));
     for folder in folders {
-        if !inside(root, &folder.path) {
+        if !inside(root, &folder.path) || through_a_link(root, &folder.path) {
             continue;
         }
         let is_dir = fs::symlink_metadata(&folder.path).is_ok_and(|m| m.file_type().is_dir());
@@ -329,6 +347,47 @@ mod tests {
             fs::symlink_metadata(&file).is_ok(),
             "the link itself is left too"
         );
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn nothing_under_a_folder_replaced_by_a_link_is_touched() {
+        let root = scratch("linkdir");
+        let log = root.join("pasted.tsv");
+        let landed = root.join("SMKVM");
+        let folder = landed.join("slides");
+        fs::create_dir_all(&folder).unwrap();
+        let file = folder.join("a.pdf");
+        fs::write(&file, b"a").unwrap();
+        let then = SystemTime::now();
+        record(&log, &[(folder.clone(), true), (file.clone(), false)], then).unwrap();
+        // The folder is moved elsewhere and a link left in its place.
+        let elsewhere = root.join("kept");
+        fs::rename(&folder, &elsewhere).unwrap();
+        std::os::unix::fs::symlink(&elsewhere, &folder).unwrap();
+        // Same size and time as recorded, because it is the very file.
+        sweep(&log, &landed, then + KEEP + DAY, KEEP).unwrap();
+        assert!(elsewhere.join("a.pdf").exists());
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn a_file_handed_to_another_paste_is_kept_from_then() {
+        let root = scratch("again");
+        let log = root.join("pasted.tsv");
+        let landed = root.join("SMKVM");
+        fs::create_dir_all(&landed).unwrap();
+        let file = landed.join("x.txt");
+        fs::write(&file, b"x").unwrap();
+        let then = SystemTime::now();
+        record(&log, &[(file.clone(), false)], then).unwrap();
+        record(&log, &[(file.clone(), false)], then + 6 * DAY).unwrap();
+
+        sweep(&log, &landed, then + KEEP + DAY, KEEP).unwrap();
+        assert!(file.exists(), "kept seven days from the second paste");
+        sweep(&log, &landed, then + 6 * DAY + KEEP + DAY, KEEP).unwrap();
+        assert!(!file.exists());
         fs::remove_dir_all(&root).unwrap();
     }
 
