@@ -90,7 +90,17 @@ pub struct ReadDone {
     /// For a file list read off the clipboard: the files it names, already
     /// described -- walked off the loop, because a folder can be large and
     /// the loop is the one carrying the person's input.
-    described: Option<Result<Offered, String>>,
+    described: Option<Result<Offered, Undescribed>>,
+}
+
+/// Why a file list read off the clipboard is not offered as files.
+#[derive(Debug)]
+enum Undescribed {
+    /// It names nothing on this machine: a copied link, as a browser
+    /// offers one. Expected, and the copy goes as its text.
+    NothingHere,
+    /// It names files that could not be looked at.
+    Unreadable(String),
 }
 
 /// What the clipboard side of the daemon noticed.
@@ -859,10 +869,11 @@ impl Sharing {
                     Err(_) => Vec::new(),
                 };
                 if paths.is_empty() {
-                    return Err("the copied file list names nothing on this machine".to_string());
+                    return Err(Undescribed::NothingHere);
                 }
-                disk::describe(id, &paths)
-                    .map_err(|e| format!("could not describe the copied files: {e}"))
+                disk::describe(id, &paths).map_err(|e| {
+                    Undescribed::Unreadable(format!("could not describe the copied files: {e}"))
+                })
             });
             let _ = done.blocking_send(ReadDone {
                 seq,
@@ -875,10 +886,17 @@ impl Sharing {
 
     /// Turn the list of paths an application copied here into the manifest
     /// the other machines are given, and remember where the files are.
-    fn manifest_for(&mut self, described: Result<Offered, String>) -> Result<Vec<u8>, ClipError> {
+    fn manifest_for(
+        &mut self,
+        described: Result<Offered, Undescribed>,
+    ) -> Result<Vec<u8>, ClipError> {
         let offered = match described {
             Ok(offered) => offered,
-            Err(why) => {
+            Err(Undescribed::NothingHere) => {
+                debug!("the copied list names nothing on this machine; it goes as its text");
+                return Err(ClipError::OwnerRefused);
+            }
+            Err(Undescribed::Unreadable(why)) => {
                 warn!("{why}");
                 return Err(ClipError::OwnerRefused);
             }
