@@ -43,6 +43,52 @@ impl Edge {
         }
     }
 
+    // A barrier may not cross the seam between local monitors. On staggered
+    // monitors only part of that edge is a seam; keep its exposed ends.
+    fn exposed(self, monitors: &[Monitor]) -> Vec<(i32, i32, i32, i32)> {
+        let (x, y, x2, y2) = self.line();
+        let vertical = self.dx != 0;
+        let mut segments = if vertical {
+            vec![(y, y2)]
+        } else {
+            vec![(x, x2)]
+        };
+        for neighbor in monitors.iter().map(|m| m.local) {
+            let adjacent = match (self.dx, self.dy) {
+                (-1, _) => neighbor.right() == x,
+                (1, _) => neighbor.x == x,
+                (_, -1) => neighbor.bottom() == y,
+                _ => neighbor.y == y,
+            };
+            if !adjacent {
+                continue;
+            }
+            let (start, end) = if vertical {
+                (neighbor.y, neighbor.bottom() - 1)
+            } else {
+                (neighbor.x, neighbor.right() - 1)
+            };
+            let mut remaining = Vec::new();
+            for (a, b) in segments {
+                if end < a || start > b {
+                    remaining.push((a, b));
+                } else {
+                    if a < start {
+                        remaining.push((a, start - 1));
+                    }
+                    if b > end {
+                        remaining.push((end + 1, b));
+                    }
+                }
+            }
+            segments = remaining;
+        }
+        segments
+            .into_iter()
+            .map(|(a, b)| if vertical { (x, a, x, b) } else { (a, y, b, y) })
+            .collect()
+    }
+
     fn entry(self, (x, y): (f32, f32)) -> Point {
         let (x1, y1, _, _) = self.line();
         self.rect.clamp_point(Point::new(
@@ -89,11 +135,15 @@ impl Portal {
             let mut monitor = Monitor::new(format!("portal-{}", i + 1), rect);
             monitor.primary = rect.contains(Point::new(0, 0));
             monitors.push(monitor);
+        }
+        for rect in monitors.iter().map(|m| m.local) {
             for (dx, dy) in [(-1, 0), (1, 0), (0, -1), (0, 1)] {
-                let id = BarrierID::new(u32::try_from(barriers.len() + 1)?).unwrap();
                 let edge = Edge { rect, dx, dy };
-                barriers.push(Barrier::new(id, edge.line()));
-                edges.insert(id, edge);
+                for line in edge.exposed(&monitors) {
+                    let id = BarrierID::new(u32::try_from(barriers.len() + 1)?).unwrap();
+                    barriers.push(Barrier::new(id, line));
+                    edges.insert(id, edge);
+                }
             }
         }
         let response = portal
@@ -360,6 +410,25 @@ mod tests {
         };
         assert_eq!(edge.line(), (0, 40, 0, 759));
         assert_eq!(edge.entry((0., 490.)), Point::new(-1, 490));
+    }
+
+    #[test]
+    fn staggered_monitors_keep_the_exposed_parts_of_a_shared_edge() {
+        let left = Rect::new(-100, 0, 100, 120);
+        let right = Rect::new(0, 10, 200, 100);
+        let monitors = [Monitor::new("left", left), Monitor::new("right", right)];
+        let edge = Edge {
+            rect: left,
+            dx: 1,
+            dy: 0,
+        };
+        assert_eq!(edge.exposed(&monitors), [(0, 0, 0, 9), (0, 110, 0, 119)]);
+        let seam = Edge {
+            rect: right,
+            dx: -1,
+            dy: 0,
+        };
+        assert!(seam.exposed(&monitors).is_empty());
     }
 
     #[test]

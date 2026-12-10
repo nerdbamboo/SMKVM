@@ -93,7 +93,10 @@ transfer path. Initiating a file drag from the Linux server is unsupported.
    and horizontal scrolling if supported. After returning, type locally and
    verify that no key or button remains held on either machine.
 4. With a disposable editor on each machine, copy distinct text in each
-   direction and paste. On GNOME use a native Wayland application for one
+   direction and paste. Allow one second between directions. The existing
+   clipboard exchange filters matching formats for 750 ms after a remote
+   offer and can suppress a genuinely new copy during that interval.
+   On GNOME use a native Wayland application for one
    end of the check. Repeat with an image if image sharing is enabled.
 5. During a later crossing, hold a modifier and temporarily unplug the
    **test server's** network cable (ensure there is no alternate route).
