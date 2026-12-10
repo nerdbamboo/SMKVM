@@ -14,12 +14,13 @@ use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime};
 
 use anyhow::{Context, Result};
+#[cfg(not(target_os = "linux"))]
 use smkvm_clipboard::{CatchDrag, Drive};
 use smkvm_config::status::{Machine, MachineState, PlacedMonitor, Status};
 use smkvm_config::{paths, Config};
-use smkvm_core::{
-    Action, ClientHealth, Event, LocalAction, Placement, PointerMode, Server, Settings,
-};
+use smkvm_core::PointerMode;
+use smkvm_core::{Action, ClientHealth, Event, LocalAction, Placement, Server, Settings};
+#[cfg(not(target_os = "linux"))]
 use smkvm_input::Inject;
 use smkvm_layout::DeviceId;
 use smkvm_net::identity::Identity;
@@ -129,6 +130,8 @@ struct Attached {
     generation: u64,
     reader: JoinHandle<()>,
     last_heard: Instant,
+    #[cfg(target_os = "linux")]
+    last_heartbeat: Instant,
 }
 
 /// Something a client's reader task noticed.
@@ -189,10 +192,15 @@ struct Daemon {
     config_stamp: Option<(SystemTime, u64)>,
     attached: HashMap<DeviceId, Attached>,
     generation: u64,
+    #[cfg(target_os = "linux")]
+    return_to: Option<(i32, i32)>,
+    #[cfg(not(target_os = "linux"))]
     injector: Box<dyn platform::InjectAndReport>,
+    #[cfg(not(target_os = "linux"))]
     capture: platform::CaptureHandle,
     sharing: Sharing,
     /// Picks up what is being dragged as the cursor leaves this machine.
+    #[cfg(not(target_os = "linux"))]
     catcher: Option<Box<dyn CatchDrag>>,
     from_clients: Sender<FromClient>,
     heartbeat: Duration,
@@ -209,11 +217,14 @@ pub async fn run(
     config_path: PathBuf,
     layout: smkvm_layout::Layout,
 ) -> Result<()> {
+    #[cfg(not(target_os = "linux"))]
     let (events_tx, mut events) = mpsc::channel::<Event>(4096);
     let (from_clients_tx, mut from_clients) = mpsc::channel::<FromClient>(256);
     let (arrivals_tx, mut arrivals) = mpsc::channel::<Arrival>(8);
 
+    #[cfg(not(target_os = "linux"))]
     let mut injector = platform::injector()?;
+    #[cfg(not(target_os = "linux"))]
     let capture = platform::start_capture(events_tx.clone())?;
 
     let mut server = Server::new(
@@ -231,9 +242,16 @@ pub async fn run(
     }
     server.set_placements(placements);
     // This machine's own displays, so it has a place on the desktop.
+    #[cfg(not(target_os = "linux"))]
     let monitors = injector
         .monitors()
         .context("reading this machine's displays")?;
+    #[cfg(target_os = "linux")]
+    let (link, mut requests) = crate::linux_capture::channel();
+    #[cfg(target_os = "linux")]
+    let (monitors, backend) = crate::linux_capture::open().await?;
+    #[cfg(target_os = "linux")]
+    let mut capture_loop = std::pin::pin!(backend.run(link));
     info!(count = monitors.len(), "this machine's displays");
     server.handle(
         Event::ClientMonitors {
@@ -257,6 +275,7 @@ pub async fn run(
         },
     );
 
+    #[cfg(not(target_os = "linux"))]
     let catcher = match platform::drop_catcher() {
         Ok(catcher) => Some(catcher),
         Err(e) => {
@@ -266,6 +285,10 @@ pub async fn run(
     };
 
     let heartbeat = Duration::from_millis(u64::from(config.network.heartbeat_ms.max(500)));
+    // A long network interval must never prolong a Linux input grab. Clients
+    // answer our pings regardless of their own configured interval.
+    #[cfg(target_os = "linux")]
+    let heartbeat = heartbeat.min(Duration::from_secs(5));
     let mut daemon = Daemon {
         me: identity.id(),
         last_active: identity.id(),
@@ -275,9 +298,14 @@ pub async fn run(
         config_path,
         attached: HashMap::new(),
         generation: 0,
+        #[cfg(target_os = "linux")]
+        return_to: None,
+        #[cfg(not(target_os = "linux"))]
         injector,
+        #[cfg(not(target_os = "linux"))]
         capture,
         sharing,
+        #[cfg(not(target_os = "linux"))]
         catcher,
         from_clients: from_clients_tx,
         heartbeat,
@@ -315,9 +343,28 @@ pub async fn run(
     let mut housekeeping = tokio::time::interval(HOUSEKEEPING);
     housekeeping.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
-    loop {
+    let outcome = loop {
+        #[cfg(target_os = "linux")]
+        let input = async {
+            tokio::select! {
+                result = &mut capture_loop => result.map(|_| None),
+                Some(request) = requests.recv() => Ok(Some(request)),
+            }
+        };
+        #[cfg(not(target_os = "linux"))]
+        let input = async { Ok::<_, anyhow::Error>(events.recv().await) };
         tokio::select! {
-            Some(event) = events.recv() => daemon.handle(event),
+            result = input => {
+                let input = match result {
+                    Ok(Some(input)) => input,
+                    Ok(None) => break Ok(()),
+                    Err(error) => break Err(error),
+                };
+                #[cfg(target_os = "linux")]
+                daemon.capture_request(input);
+                #[cfg(not(target_os = "linux"))]
+                daemon.handle(input);
+            },
             Some(from) = from_clients.recv() => match from {
                 FromClient::Gone { device, generation } => daemon.gone(device, generation),
                 FromClient::Message { device, generation, msg } => daemon.heard(device, generation, msg),
@@ -332,11 +379,11 @@ pub async fn run(
             }
             _ = crate::stopping() => {
                 info!("stopping");
-                break;
+                break Ok(());
             }
         }
         daemon.maybe_write_status();
-    }
+    };
 
     // Everything connected is told, so nothing stays held down anywhere and
     // no pointer stays out of the way.
@@ -347,7 +394,7 @@ pub async fn run(
     Status::remove(&daemon.status_path);
     // Returning drops the capture, which uninstalls the hooks: that is what
     // gives the keyboard and mouse back if the cursor was elsewhere.
-    Ok(())
+    outcome
 }
 
 impl Daemon {
@@ -380,9 +427,39 @@ impl Daemon {
         }
     }
 
+    #[cfg(target_os = "linux")]
+    fn capture_request(&mut self, request: crate::linux_capture::Request) {
+        if self.return_to.is_none() {
+            for event in request.events {
+                self.handle(event);
+            }
+        }
+        let active = self.attached.get(&self.server.active());
+        let _ = request.reply.send(crate::linux_capture::Decision {
+            remote: active.is_some(),
+            ready: self
+                .attached
+                .keys()
+                .any(|id| self.server.client_health(*id) == Some(ClientHealth::Ready)),
+            pending: self.server.waiting_at_edge(),
+            return_to: self.return_to.take(),
+            heartbeat_deadline: active
+                .map(|peer| peer.last_heartbeat + self.heartbeat * MISSED_HEARTBEATS),
+        });
+    }
+
     fn act(&mut self, action: Action, queue: &mut Vec<Event>) {
         match action {
             Action::Send { to, msg } => self.send(to, msg, queue),
+            #[cfg(target_os = "linux")]
+            Action::Local(LocalAction::SetPointerMode(mode)) => {
+                if mode == PointerMode::Local {
+                    self.server.forget_captured_input();
+                }
+            }
+            #[cfg(target_os = "linux")]
+            Action::Local(LocalAction::WarpCursor { x, y }) => self.return_to = Some((x, y)),
+            #[cfg(not(target_os = "linux"))]
             Action::Local(LocalAction::SetPointerMode(mode)) => {
                 let captured = mode == PointerMode::Captured;
                 self.capture.set_swallow(captured);
@@ -403,6 +480,7 @@ impl Daemon {
                     warn!(captured, "the local pointer would not move: {e}");
                 }
             }
+            #[cfg(not(target_os = "linux"))]
             Action::Local(LocalAction::WarpCursor { x, y }) => {
                 if let Err(e) = self.injector.move_to(x, y) {
                     warn!("the local pointer would not go to {x},{y}: {e}");
@@ -446,6 +524,7 @@ impl Daemon {
     /// The cursor is leaving this machine. If the button is held, something
     /// may be being dragged; find out, and if so offer it and tell the
     /// machine the cursor is going to.
+    #[cfg(not(target_os = "linux"))]
     fn pick_up_drag(&mut self) {
         if !self.sharing.files_enabled() || !self.server.held_buttons().contains(&MouseButton::Left)
         {
@@ -566,6 +645,8 @@ impl Daemon {
                 generation,
                 reader,
                 last_heard: Instant::now(),
+                #[cfg(target_os = "linux")]
+                last_heartbeat: Instant::now(),
             },
         );
         self.handle(Event::ClientUp { device, name });
@@ -598,6 +679,10 @@ impl Daemon {
         }
         if let Some(client) = self.attached.get_mut(&device) {
             client.last_heard = Instant::now();
+            #[cfg(target_os = "linux")]
+            if matches!(msg, ClientControl::Ping { .. } | ClientControl::Pong { .. }) {
+                client.last_heartbeat = client.last_heard;
+            }
         }
         match msg {
             ClientControl::Monitors { monitors } => {

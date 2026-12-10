@@ -43,12 +43,11 @@ Barrier と Synergy の代わりとして書いた。どちらも保守が止ま
   カーソルを持っているかを示す。設定は変わればそのつど読み直されるので、
   画面を並べ替えた手応えはすぐに返ってくる。
 
-今のところ Windows と Linux (X11)。キーボードとマウスを持つ機械は当面
-Windows である必要があり、Linux の機械は受け取る側になる。
+Windows、GNOME Wayland、X11 でキーボードとマウスを共有できる。この版の Linux クライアントは X11 経由で入力を受け取る。Linux サーバーでは F12 で入力が手元に戻り、サーバーが終了する。最初の切り替えは 15 秒まで。[Ubuntu の設定と実機での確認手順](docs/linux-server.md)を参照。
 
 ## はじめる
 
-一度ビルドする (Rust 1.82 以降):
+最新の安定版 Rust でビルドする:
 
 ```
 cargo build --release -p smkvm-cli -p smkvm-gui

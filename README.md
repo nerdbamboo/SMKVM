@@ -43,12 +43,11 @@ past which sharing silently stopped.
   and which one has the cursor. The configuration is picked up when it changes,
   so arranging screens is felt at once.
 
-Windows and Linux (X11) today. The machine that owns the keyboard and mouse
-has to be Windows for now; Linux machines receive.
+Windows, GNOME Wayland and X11 can share their keyboard and mouse. Linux clients in this release receive through X11. On a Linux server, F12 returns input locally and stops the server. The first crossing is limited to 15 seconds. See the [Ubuntu setup and at-desk checks](docs/linux-server.md).
 
 ## Getting started
 
-Build once (Rust 1.82 or later):
+Build with current stable Rust:
 
 ```
 cargo build --release -p smkvm-cli -p smkvm-gui

@@ -42,12 +42,11 @@ Barrier와 Synergy를 대신하려고 만들었다. 둘 다 유지보수가 끊�
   있는지 보여 준다. 설정은 바뀌면 곧바로 다시 읽으므로, 화면을 옮긴 것이
   바로 느껴진다.
 
-오늘은 Windows와 Linux(X11). 키보드와 마우스를 쥐는 기계는 당분간
-Windows여야 하고, Linux 기계는 받는 쪽이다.
+Windows, GNOME Wayland, X11에서 키보드와 마우스를 공유할 수 있다. 이 버전의 Linux 클라이언트는 X11을 통해 입력을 받는다. Linux 서버에서 F12를 누르면 입력이 로컬로 돌아오고 서버가 종료된다. 첫 전환은 15초로 제한된다. [Ubuntu 설정과 현장 점검 절차](docs/linux-server.md)를 참고한다.
 
 ## 시작하기
 
-한 번 빌드한다 (Rust 1.82 이상):
+최신 안정판 Rust로 빌드한다:
 
 ```
 cargo build --release -p smkvm-cli -p smkvm-gui
