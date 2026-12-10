@@ -352,6 +352,18 @@ impl Server {
         self.cursor
     }
 
+    /// A delayed crossing still needs the physical pointer held at the edge.
+    pub fn waiting_at_edge(&self) -> bool {
+        self.pending.is_some() && !self.settings.switch_delay.is_zero()
+    }
+
+    /// Captures which stop observing keys on return cannot see releases made
+    /// afterwards. Start the next crossing with a fresh input state.
+    pub fn forget_captured_input(&mut self) {
+        self.keys.clear();
+        self.buttons.clear();
+    }
+
     pub fn pointer_mode(&self) -> PointerMode {
         self.mode
     }

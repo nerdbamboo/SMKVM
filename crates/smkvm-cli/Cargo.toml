@@ -49,3 +49,9 @@ windows = { version = "0.58", features = [
     "Win32_System_StationsAndDesktops",
     "Win32_System_Threading",
 ] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+ashpd = { version = "0.13", default-features = false, features = ["tokio", "input_capture"] }
+reis = { version = "0.7", features = ["tokio"] }
+futures-util = "0.3"
+x11rb = { version = "0.13", features = ["xinput", "xfixes"] }

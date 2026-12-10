@@ -4,10 +4,12 @@
 //! having a way to capture input, which not every platform has yet. Saying so
 //! plainly beats starting and then doing nothing.
 
-#[cfg_attr(windows, allow(unused_imports))]
+#[cfg_attr(any(windows, target_os = "linux"), allow(unused_imports))]
 use anyhow::{bail, Context, Result};
+#[cfg(not(target_os = "linux"))]
 use smkvm_core::Event;
 use smkvm_input::{Inject, Monitors};
+#[cfg(not(target_os = "linux"))]
 use tokio::sync::mpsc::Sender;
 
 use std::path::PathBuf;
@@ -397,7 +399,7 @@ impl CaptureHandle {
     }
 }
 
-#[cfg(not(windows))]
+#[cfg(not(any(windows, target_os = "linux")))]
 pub fn start_capture(_events: Sender<Event>) -> Result<CaptureHandle> {
     bail!(
         "this build cannot capture the keyboard and mouse on this platform, so it \
@@ -406,10 +408,10 @@ pub fn start_capture(_events: Sender<Event>) -> Result<CaptureHandle> {
     )
 }
 
-#[cfg(not(windows))]
+#[cfg(not(any(windows, target_os = "linux")))]
 pub struct CaptureHandle;
 
-#[cfg(not(windows))]
+#[cfg(not(any(windows, target_os = "linux")))]
 impl CaptureHandle {
     pub fn set_swallow(&self, _swallow: bool) {}
 }
