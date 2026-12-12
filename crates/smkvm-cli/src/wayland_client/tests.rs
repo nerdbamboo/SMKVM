@@ -4,7 +4,6 @@ use std::os::unix::fs::PermissionsExt;
 use reis::eis;
 use reis::handshake::EisHandshaker;
 use reis::request::{EisRequest, EisRequestConverter};
-use reis::PendingRequestResult;
 use smkvm_core::Client;
 use smkvm_proto::ServerControl;
 
@@ -90,6 +89,8 @@ async fn compositor(ctx: &eis::Context) -> EisRequestConverter {
             } else if let Some(response) = handshake.handle_request(request).unwrap() {
                 assert_eq!(response.context_type, eis::handshake::ContextType::Sender);
                 let c = EisRequestConverter::new(ctx, response, 1);
+                // Mutter can ping between the handshake and the first seat.
+                let _ = c.handle().connection().ping(1);
                 let _ = c.handle().add_seat(None, pointer | Cap::Keyboard);
                 ctx.flush().unwrap();
                 converter = Some(c);
@@ -174,4 +175,63 @@ async fn framed_input_on_leave_disconnect_and_cancel() {
             ]
         );
     }
+}
+
+// A read can consume bytes without producing a complete event. The second
+// write must wake the sender on its own, without a timer polling open().
+#[tokio::test]
+async fn a_split_handshake_wakes_the_sender_again() {
+    use std::io::Read;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    // Get a real handshake_version message, then fragment it on the wire.
+    let (source, mut wire) = UnixStream::pair().unwrap();
+    let eis = eis::Context::new(source).unwrap();
+    eis.handshake().handshake_version(1);
+    eis.flush().unwrap();
+    drop(eis);
+    let mut message = Vec::new();
+    wire.read_to_end(&mut message).unwrap();
+    let (mut peer, client) = UnixStream::pair().unwrap();
+    let queued = client.try_clone().unwrap();
+    peer.write_all(&message[..8]).unwrap();
+    peer.set_nonblocking(true).unwrap();
+    let mut peer = tokio::net::UnixStream::from_std(peer).unwrap();
+
+    let compositor = tokio::spawn(async move {
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while rustix::io::ioctl_fionread(&queued).unwrap() != 0 {
+                tokio::task::yield_now().await;
+            }
+            peer.write_all(&message[8..]).await.unwrap();
+            peer.read_u8().await.unwrap();
+        })
+        .await
+        .expect("sender did not respond to the completed event");
+        peer
+    });
+    tokio::select! {
+        result = compositor => { let _peer = result.unwrap(); }
+        _ = open(client) => panic!("unexpected end of EI setup"),
+    }
+}
+
+#[tokio::test]
+async fn monitoring_detects_a_disconnect_after_setup() {
+    let (a, b) = UnixStream::pair().unwrap();
+    let ctx = eis::Context::new(a).unwrap();
+    let (opened, server) = tokio::time::timeout(Duration::from_secs(3), async {
+        tokio::join!(open(b), compositor(&ctx))
+    })
+    .await
+    .unwrap();
+    let (_devices, mut events) = opened.unwrap();
+    server
+        .handle()
+        .disconnected(eis::connection::DisconnectReason::Disconnected, None);
+    let error = tokio::time::timeout(Duration::from_secs(2), monitor(&mut events))
+        .await
+        .unwrap()
+        .unwrap_err();
+    assert!(error.to_string().contains("disconnected"), "{error}");
 }
