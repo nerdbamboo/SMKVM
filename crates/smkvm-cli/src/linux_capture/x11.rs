@@ -13,7 +13,10 @@ use x11rb::{
     protocol::{
         xfixes::ConnectionExt as _,
         xinput::{ConnectionExt as _, Device, EventMask, RawMotionEvent, XIEventMask},
-        xproto::{ConnectionExt as _, EventMask as CoreMask, GrabMode, GrabStatus, Window},
+        xproto::{
+            ConnectionExt as _, CreateWindowAux, EventMask as CoreMask, GrabMode, GrabStatus,
+            Window, WindowClass,
+        },
         Event as XEvent,
     },
     rust_connection::RustConnection,
@@ -25,6 +28,7 @@ use super::{key_event, Lease, Link, Watchdog};
 pub struct Capture {
     conn: RustConnection,
     root: Window,
+    grab_window: Window,
     screens: Vec<Rect>,
 }
 
@@ -37,7 +41,11 @@ impl Capture {
         let monitors = X11Input::open_display(display)?.monitors()?;
         let (conn, screen) = x11rb::connect(display)?;
         let root = conn.setup().roots[screen].root;
-        conn.xinput_xi_query_version(2, 1)?.reply()?;
+        let xi = conn.xinput_xi_query_version(2, 1)?.reply()?;
+        ensure!(
+            (xi.major_version, xi.minor_version) >= (2, 1),
+            "XInput 2.1 is required for raw motion during a pointer grab"
+        );
         conn.xfixes_query_version(4, 0)?.reply()?;
         conn.xinput_xi_select_events(
             root,
@@ -47,12 +55,33 @@ impl Capture {
             }],
         )?
         .check()?;
+        // Xorg's FilterRawEvents skips root delivery to the owner of a
+        // grab on that root. A core grab cannot deliver XI2 raw motion
+        // itself. Grab on a mapped, off-screen child so motion, buttons
+        // and keys still share one ordered event queue.
+        let grab_window = conn.generate_id()?;
+        conn.create_window(
+            0,
+            grab_window,
+            root,
+            -1,
+            -1,
+            1,
+            1,
+            0,
+            WindowClass::INPUT_ONLY,
+            0,
+            &CreateWindowAux::new().override_redirect(1),
+        )?
+        .check()?;
+        conn.map_window(grab_window)?.check()?;
         let screens = monitors.iter().map(|m| m.local).collect();
         Ok((
             monitors,
             Self {
                 conn,
                 root,
+                grab_window,
                 screens,
             },
         ))
@@ -77,7 +106,7 @@ impl Capture {
             .conn
             .grab_pointer(
                 false,
-                self.root,
+                self.grab_window,
                 CoreMask::BUTTON_PRESS | CoreMask::BUTTON_RELEASE,
                 GrabMode::ASYNC,
                 GrabMode::ASYNC,
@@ -109,14 +138,18 @@ impl Capture {
     pub(super) async fn run(self, link: Link, watchdog: &Watchdog, mut lease: Lease) -> Result<()> {
         let mut grabbed = false;
         let mut ready = false;
+        let mut motion = MotionLog::default();
         loop {
             let mut input = Vec::new();
             match self.conn.poll_for_event()? {
                 None => tokio::time::sleep(Duration::from_millis(4)).await,
-                Some(XEvent::XinputRawMotion(m)) if ready => {
+                Some(XEvent::XinputRawMotion(m)) if ready || grabbed => {
                     let (dx, dy) = axes(&m);
                     if grabbed {
-                        input.push(Event::PointerBy { dx, dy });
+                        motion.received(&m, dx, dy, ready);
+                        if ready {
+                            input.push(Event::PointerBy { dx, dy });
+                        }
                     } else {
                         let pos = self.conn.query_pointer(self.root)?.reply()?;
                         let p = Point::new(pos.root_x.into(), pos.root_y.into());
@@ -151,19 +184,98 @@ impl Capture {
                 _ => {}
             }
             let state = link.update(input).await?;
-            let deadline = lease.deadline(&state, Instant::now())?;
+            let now = Instant::now();
+            let deadline = lease.deadline(&state, now)?;
             if state.remote || grabbed {
                 watchdog.set(Some(deadline))?;
             }
             if state.remote && !grabbed {
                 self.grab()?;
+                motion = MotionLog::default();
             }
             if grabbed && !state.remote {
                 self.release(state.return_to)?;
                 watchdog.set(None)?;
             }
+            if grabbed {
+                motion.report(now, !state.remote);
+            }
+            if state.remote != grabbed || state.ready != ready {
+                tracing::debug!(
+                    ready = state.ready,
+                    remote = state.remote,
+                    return_to = ?state.return_to,
+                    "X11 capture state changed"
+                );
+            }
             grabbed = state.remote;
             ready = state.ready;
+        }
+    }
+}
+
+// Report quiet seconds too. They distinguish a silent XI2 stream from
+// raw motion rejected by the ready check or rounded to zero.
+struct MotionLog {
+    since: Instant,
+    first: bool,
+    raw: u64,
+    pointer_by: u64,
+    dx: i64,
+    dy: i64,
+}
+
+impl Default for MotionLog {
+    fn default() -> Self {
+        Self {
+            since: Instant::now(),
+            first: true,
+            raw: 0,
+            pointer_by: 0,
+            dx: 0,
+            dy: 0,
+        }
+    }
+}
+
+impl MotionLog {
+    fn received(&mut self, event: &RawMotionEvent, dx: i32, dy: i32, ready: bool) {
+        if self.first {
+            tracing::debug!(
+                device = event.deviceid,
+                source = event.sourceid,
+                dx,
+                dy,
+                ready,
+                "X11 first raw motion after grab"
+            );
+            self.first = false;
+        }
+        self.raw += 1;
+        if ready {
+            self.pointer_by += 1;
+            self.dx += i64::from(dx);
+            self.dy += i64::from(dy);
+        }
+    }
+
+    fn report(&mut self, now: Instant, released: bool) {
+        let elapsed = now.duration_since(self.since);
+        if released || elapsed >= Duration::from_secs(1) {
+            tracing::debug!(
+                ms = elapsed.as_millis(),
+                raw = self.raw,
+                pointer_by = self.pointer_by,
+                dx = self.dx,
+                dy = self.dy,
+                released,
+                "X11 grabbed motion"
+            );
+            *self = Self {
+                since: now,
+                first: self.first,
+                ..Self::default()
+            };
         }
     }
 }
@@ -243,6 +355,7 @@ mod virtual_display {
     use smkvm_proto::Key;
     use std::io::{BufRead, BufReader, ErrorKind};
     use std::process::{Child, Command, Stdio};
+    use x11rb::protocol::xtest::ConnectionExt as _;
 
     struct PrivateServer(Child);
     impl Drop for PrivateServer {
@@ -297,7 +410,7 @@ mod virtual_display {
                 for event in r.events {
                     match event {
                         Event::PointerBy { dx, .. } if dx > 0 && !crossed => crossed = true,
-                        Event::PointerBy { .. } if crossed => moved = true,
+                        Event::PointerBy { dx: -7, dy: 11 } if injected => moved = true,
                         Event::Wheel(s) if s.dy == 120 => wheel = true,
                         Event::Button {
                             button: MouseButton::Left,
@@ -314,7 +427,6 @@ mod virtual_display {
                 }
                 if !crossed {
                     fake.move_to(monitors[0].local.right() - 1, 100)?;
-                    use x11rb::protocol::xtest::ConnectionExt as _;
                     // Relative XTEST motion attempts to push past the clamped edge.
                     conn.xtest_fake_input(
                         x11rb::protocol::xproto::MOTION_NOTIFY_EVENT,
@@ -334,7 +446,18 @@ mod virtual_display {
                         .grab_keyboard(false, root, CURRENT_TIME, GrabMode::ASYNC, GrabMode::ASYNC)?
                         .reply()?;
                     if reply.status == GrabStatus::ALREADY_GRABBED {
-                        fake.move_to(305, 105)?;
+                        // Require this exact relative motion after the grab. A
+                        // queued edge event can otherwise look like a move.
+                        conn.xtest_fake_input(
+                            x11rb::protocol::xproto::MOTION_NOTIFY_EVENT,
+                            1,
+                            0,
+                            root,
+                            -7,
+                            11,
+                            0,
+                        )?
+                        .check()?;
                         fake.key(Key(4), true)?;
                         fake.key(Key(4), false)?;
                         fake.button(MouseButton::Left, true)?;
