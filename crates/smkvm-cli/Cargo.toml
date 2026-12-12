@@ -51,7 +51,9 @@ windows = { version = "0.58", features = [
 ] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
-ashpd = { version = "0.13", default-features = false, features = ["tokio", "input_capture"] }
+ashpd = { version = "0.13", default-features = false, features = ["tokio", "input_capture", "remote_desktop", "screencast"] }
+rustix = { version = "1", features = ["time"] }
+tempfile = "3"
 reis = { version = "0.7", features = ["tokio"] }
 futures-util = "0.3"
 x11rb = { version = "0.13", features = ["xinput", "xfixes"] }

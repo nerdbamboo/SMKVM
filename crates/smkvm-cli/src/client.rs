@@ -34,6 +34,26 @@ const LOOK_FOR_BLOCKAGE: Duration = Duration::from_millis(500);
 
 /// Connect, stay connected, and reconnect when the link goes.
 pub async fn run(identity: Identity, peer: Peer, address: String, config: Config) -> Result<()> {
+    #[cfg(target_os = "linux")]
+    if platform::wayland_session() {
+        return crate::wayland_client::run(identity, peer, address, config).await;
+    }
+    reconnect(identity, peer, address, config, Backend::Native).await
+}
+
+pub(super) enum Backend {
+    Native,
+    #[cfg(target_os = "linux")]
+    Wayland(crate::wayland_client::Devices),
+}
+
+pub(super) async fn reconnect(
+    identity: Identity,
+    peer: Peer,
+    address: String,
+    config: Config,
+    backend: Backend,
+) -> Result<()> {
     // Backoff with a ceiling: a machine that is merely asleep should be picked
     // up promptly when it wakes, without hammering the network meanwhile.
     let mut wait = Duration::from_millis(250);
@@ -46,21 +66,24 @@ pub async fn run(identity: Identity, peer: Peer, address: String, config: Config
         Role::Client,
         &config.clipboard,
         &config.transfer,
-        match platform::clipboard() {
-            Ok(backends) => Some(backends),
-            Err(e) => {
-                warn!("the clipboard on this machine cannot be shared: {e:#}");
-                None
+        if matches!(backend, Backend::Native) {
+            match platform::clipboard() {
+                Ok(backends) => Some(backends),
+                Err(e) => {
+                    warn!("the clipboard on this machine cannot be shared: {e:#}");
+                    None
+                }
             }
+        } else {
+            None
         },
     );
     let status_path = paths::status_file();
-    let heartbeat = Duration::from_millis(u64::from(config.network.heartbeat_ms.max(500)));
 
     loop {
         write_status(&status_path, &config, &peer, MachineState::Away, false);
         let outcome = tokio::select! {
-            outcome = session(&identity, &peer, &address, &config, &mut sharing, &status_path, heartbeat) => outcome,
+            outcome = session(&identity, &peer, &address, &config, &mut sharing, &status_path, &backend) => outcome,
             _ = crate::stopping() => {
                 info!("stopping");
                 Status::remove(&status_path);
@@ -93,9 +116,14 @@ async fn session(
     config: &Config,
     sharing: &mut Sharing,
     status_path: &Path,
-    heartbeat: Duration,
+    backend: &Backend,
 ) -> Result<()> {
-    let mut injector = platform::injector()?;
+    let heartbeat = Duration::from_millis(u64::from(config.network.heartbeat_ms.max(500)));
+    let mut injector = match backend {
+        Backend::Native => platform::injector()?,
+        #[cfg(target_os = "linux")]
+        Backend::Wayland(devices) => devices.injector(),
+    };
     let monitors = injector
         .monitors()
         .context("reading this machine's displays")?;
@@ -114,12 +142,16 @@ async fn session(
         .send(&ClientControl::Monitors { monitors })
         .await
         .context("reporting displays")?;
-    let mut catcher = match platform::drop_catcher() {
-        Ok(catcher) => Some(catcher),
-        Err(e) => {
-            warn!("files cannot be dragged off this machine: {e:#}");
-            None
+    let mut catcher = if matches!(backend, Backend::Native) {
+        match platform::drop_catcher() {
+            Ok(catcher) => Some(catcher),
+            Err(e) => {
+                warn!("files cannot be dragged off this machine: {e:#}");
+                None
+            }
         }
+    } else {
+        None
     };
 
     let (incoming_tx, mut incoming) = mpsc::channel::<ServerControl>(256);
@@ -143,10 +175,15 @@ async fn session(
         had_cursor,
     );
 
+    // UI refreshes and blockage probes must not extend the server's deadline.
+    let mut deadline = tokio::time::Instant::now() + silence;
     let result = loop {
         let step = tokio::select! {
-            heard = tokio::time::timeout(silence, incoming.recv()) => match heard {
-                Ok(Some(msg)) => Step::Message(msg),
+            heard = tokio::time::timeout_at(deadline, incoming.recv()) => match heard {
+                Ok(Some(msg)) => {
+                    deadline = tokio::time::Instant::now() + silence;
+                    Step::Message(msg)
+                },
                 Ok(None) => break Ok(()),
                 Err(_) => break Err(anyhow::anyhow!(
                     "nothing heard from the server for {} s; the link is presumed dead",
