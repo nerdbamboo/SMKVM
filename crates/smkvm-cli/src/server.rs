@@ -251,7 +251,7 @@ pub async fn run(
     #[cfg(target_os = "linux")]
     let (monitors, backend) = crate::linux_capture::open().await?;
     #[cfg(target_os = "linux")]
-    let mut capture_loop = std::pin::pin!(backend.run(link));
+    let mut capture_loop = std::pin::pin!(backend.run(link, config.behavior.first_crossing_limit));
     info!(count = monitors.len(), "this machine's displays");
     server.handle(
         Event::ClientMonitors {
@@ -780,6 +780,10 @@ impl Daemon {
         }
         if fresh.identity != self.config.identity {
             warn!("this machine's name changed; that takes effect when smkvm is restarted");
+        }
+        #[cfg(target_os = "linux")]
+        if fresh.behavior.first_crossing_limit != self.config.behavior.first_crossing_limit {
+            warn!("the first crossing limit changed; that takes effect when smkvm is restarted");
         }
         let actions = self
             .server

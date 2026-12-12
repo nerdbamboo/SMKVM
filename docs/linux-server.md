@@ -78,12 +78,18 @@ transfer path. Initiating a file drag from the Linux server is unsupported.
 
 ## At the desk
 
+Keep the default 15-second first crossing limit for these initial checks.
+Once they pass, you can disable just that limit on a permanent Linux server
+by setting `first_crossing_limit = false` under `[behavior]` in `smkvm.toml`
+and restarting the server.
+
 1. Start with a single connected monitor and the client to its right in the
    layout. Keep the server terminal visible. From that terminal run
    `timeout --kill-after=2s 60s target/release/smkvm run` and grant the GNOME
    dialog. Check `smkvm status` for both monitors and the active machine.
 2. Cross the shared edge and **wait without touching either machine**. The
-   first continuous remote capture of every launch has a 15-second limit.
+   first continuous remote capture after each launch lasts at most 15 seconds
+   by default.
    The Linux daemon exits on expiry and the OS returns input. Verify local
    typing and the pointer. Restart in the foreground, cross, press **F12**
    and verify the same result. F12 is reserved during capture.

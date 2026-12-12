@@ -106,10 +106,9 @@ impl Capture {
         Ok(())
     }
 
-    pub(super) async fn run(self, link: Link, watchdog: &Watchdog) -> Result<()> {
+    pub(super) async fn run(self, link: Link, watchdog: &Watchdog, mut lease: Lease) -> Result<()> {
         let mut grabbed = false;
         let mut ready = false;
-        let mut lease = Lease::default();
         loop {
             let mut input = Vec::new();
             match self.conn.poll_for_event()? {
@@ -360,7 +359,7 @@ mod virtual_display {
             Ok::<_, anyhow::Error>(())
         };
         let (result, observed) = tokio::time::timeout(Duration::from_secs(4), async {
-            tokio::join!(capture.run(link, &watchdog), driver)
+            tokio::join!(capture.run(link, &watchdog, Lease::new(false)), driver)
         })
         .await?;
         assert!(result.unwrap_err().to_string().contains("F12"));
