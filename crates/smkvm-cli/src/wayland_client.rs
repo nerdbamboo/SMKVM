@@ -16,8 +16,9 @@ use ashpd::desktop::{
 use futures_util::StreamExt;
 use reis::{
     ei,
-    event::{Connection, Device, DeviceCapability as Cap, EiEvent, Region},
-    tokio::EiConvertEventStream,
+    event::{Connection, Device, DeviceCapability as Cap, EiEvent, EiEventConverter, Region},
+    handshake::EiHandshaker,
+    PendingRequestResult,
 };
 use rustix::time::{clock_gettime, ClockId};
 use smkvm_config::{paths, Config};
@@ -25,6 +26,7 @@ use smkvm_input::{keymap::hid_to_evdev, Inject, InputError, Monitors, Result as 
 use smkvm_layout::{Monitor, Point, Rect};
 use smkvm_net::{identity::Identity, trust::Peer};
 use smkvm_proto::{Key, MouseButton, Scroll};
+use tokio::io::unix::AsyncFd;
 use tokio::sync::Notify;
 use tracing::{info, warn};
 
@@ -119,17 +121,66 @@ pub async fn run(
     result
 }
 
+// reis 0.7.1's Tokio stream can return Pending without registering a
+// waker when a readiness notification yields no complete event (e.g. a
+// partial message). Always await readability again after draining the
+// socket, both during the handshake and once devices are active.
+struct Events {
+    socket: AsyncFd<ei::Context>,
+    converter: EiEventConverter,
+}
+
+impl Events {
+    async fn read(socket: &AsyncFd<ei::Context>) -> Result<ei::Event> {
+        loop {
+            if let Some(event) = socket.get_ref().pending_event() {
+                match event {
+                    PendingRequestResult::Request(event) => return Ok(event),
+                    PendingRequestResult::ParseError(e) => return Err(reis::Error::Parse(e).into()),
+                    // A late event for an object already destroyed.
+                    PendingRequestResult::InvalidObject(_) => continue,
+                }
+            }
+            let mut ready = socket.readable().await?;
+            // Context::read drains through WouldBlock, returning a byte count
+            // (possibly zero) or an error, including EOF.
+            socket.get_ref().read().context("reading from EIS")?;
+            ready.clear_ready();
+        }
+    }
+
+    async fn sender(socket: UnixStream) -> Result<Self> {
+        let socket =
+            AsyncFd::with_interest(ei::Context::new(socket)?, tokio::io::Interest::READABLE)?;
+        let mut handshake = EiHandshaker::new("SMKVM", ei::handshake::ContextType::Sender);
+        loop {
+            if let Some(response) = handshake.handle_event(Self::read(&socket).await?)? {
+                let converter = EiEventConverter::new(socket.get_ref(), response);
+                return Ok(Self { socket, converter });
+            }
+        }
+    }
+
+    async fn next(&mut self) -> Result<EiEvent> {
+        loop {
+            if let Some(event) = self.converter.next_event() {
+                return Ok(event);
+            }
+            self.converter
+                .handle_event(Self::read(&self.socket).await?)?;
+        }
+    }
+}
+
 // Mutter exposes all logical monitors as regions on one shared absolute
 // device in an input-only session. No ScreenCast stream or Xwayland needed.
-async fn open(socket: UnixStream) -> Result<(Devices, EiConvertEventStream)> {
-    socket.set_nonblocking(true)?;
-    let (connection, mut events) = ei::Context::new(socket)?
-        .handshake_tokio("SMKVM", ei::handshake::ContextType::Sender)
-        .await?;
+async fn open(socket: UnixStream) -> Result<(Devices, Events)> {
+    let mut events = Events::sender(socket).await?;
+    let connection = events.converter.connection().clone();
     let mut keyboard = None;
     let mut pointer = None;
     loop {
-        match events.next().await.context("EIS closed during setup")?? {
+        match events.next().await? {
             EiEvent::SeatAdded(s) => {
                 s.seat.bind_capabilities(
                     Cap::PointerAbsolute | Cap::Keyboard | Cap::Scroll | Cap::Button,
@@ -181,11 +232,10 @@ fn check_event(event: EiEvent) -> Result<()> {
     }
 }
 
-async fn monitor(events: &mut EiConvertEventStream) -> Result<()> {
-    while let Some(event) = events.next().await {
-        check_event(event?)?;
+async fn monitor(events: &mut Events) -> Result<()> {
+    loop {
+        check_event(events.next().await?)?;
     }
-    bail!("EIS connection closed")
 }
 
 fn monitors(regions: &[Region]) -> Result<Vec<Monitor>> {
