@@ -38,7 +38,14 @@ pub async fn run(identity: Identity, peer: Peer, address: String, config: Config
     if platform::wayland_session() {
         return crate::wayland_client::run(identity, peer, address, config).await;
     }
-    reconnect(identity, peer, address, config, Backend::Native).await
+    let clipboard = match platform::clipboard() {
+        Ok(backends) => Some(backends),
+        Err(e) => {
+            warn!("the clipboard on this machine cannot be shared: {e:#}");
+            None
+        }
+    };
+    reconnect(identity, peer, address, config, Backend::Native, clipboard).await
 }
 
 pub(super) enum Backend {
@@ -53,6 +60,7 @@ pub(super) async fn reconnect(
     address: String,
     config: Config,
     backend: Backend,
+    clipboard: Option<crate::clipboard::Backends>,
 ) -> Result<()> {
     // Backoff with a ceiling: a machine that is merely asleep should be picked
     // up promptly when it wakes, without hammering the network meanwhile.
@@ -66,17 +74,7 @@ pub(super) async fn reconnect(
         Role::Client,
         &config.clipboard,
         &config.transfer,
-        if matches!(backend, Backend::Native) {
-            match platform::clipboard() {
-                Ok(backends) => Some(backends),
-                Err(e) => {
-                    warn!("the clipboard on this machine cannot be shared: {e:#}");
-                    None
-                }
-            }
-        } else {
-            None
-        },
+        clipboard,
     );
     let status_path = paths::status_file();
 

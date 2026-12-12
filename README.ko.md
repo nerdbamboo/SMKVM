@@ -42,7 +42,7 @@ Barrier와 Synergy를 대신하려고 만들었다. 둘 다 유지보수가 끊�
   있는지 보여 준다. 설정은 바뀌면 곧바로 다시 읽으므로, 화면을 옮긴 것이
   바로 느껴진다.
 
-Windows, GNOME Wayland, X11에서 키보드와 마우스를 공유할 수 있다. Linux 클라이언트는 X11 또는 [GNOME Wayland의 RemoteDesktop 포털](docs/linux-client.md)을 사용한다. Wayland 클라이언트는 입력만 받는다. Linux 서버에서 F12를 누르면 입력이 로컬로 돌아오고 서버가 종료된다. 처음 현장 점검을 할 때는 첫 전환에 적용되는 기본 15초 제한을 유지한다. 상시 운영하는 Linux 서버에서는 `smkvm.toml`의 `[behavior]`에 `first_crossing_limit = false`를 설정하고 서버를 재시작하면 이 제한이 해제된다. [Ubuntu 설정과 현장 점검 절차](docs/linux-server.md)를 참고한다.
+Windows, GNOME Wayland, X11에서 키보드와 마우스를 공유할 수 있다. Linux 클라이언트는 X11 또는 [GNOME Wayland의 RemoteDesktop 포털](docs/linux-client.md)을 사용한다. Wayland 클라이언트는 Clipboard 포털을 통해 텍스트, HTML, PNG도 공유할 수 있다. Linux 서버에서 F12를 누르면 입력이 로컬로 돌아오고 서버가 종료된다. 처음 현장 점검을 할 때는 첫 전환에 적용되는 기본 15초 제한을 유지한다. 상시 운영하는 Linux 서버에서는 `smkvm.toml`의 `[behavior]`에 `first_crossing_limit = false`를 설정하고 서버를 재시작하면 이 제한이 해제된다. [Ubuntu 설정과 현장 점검 절차](docs/linux-server.md)를 참고한다.
 
 ## 시작하기
 

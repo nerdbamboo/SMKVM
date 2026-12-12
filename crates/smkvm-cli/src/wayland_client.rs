@@ -32,6 +32,8 @@ use tracing::{info, warn};
 
 use crate::{client, platform::InjectAndReport};
 
+mod clipboard;
+
 fn save_token(path: &Path, token: &str) -> Result<()> {
     // Restore tokens rotate. Replace atomically, including the permissions
     // of any pre-existing file. NamedTempFile is private from creation.
@@ -62,7 +64,7 @@ pub async fn run(
         portal.version() >= 2,
         "RemoteDesktop v2 with ConnectToEIS is required"
     );
-    let session = portal.create_session(Default::default()).await?;
+    let session = Arc::new(portal.create_session(Default::default()).await?);
     let mut closed = std::pin::pin!(session.receive_closed().await?);
     let both = DeviceType::Keyboard | DeviceType::Pointer;
     portal
@@ -75,6 +77,11 @@ pub async fn run(
         )
         .await?
         .response()?;
+    let requested = if config.clipboard.enabled {
+        clipboard::request(&portal, &session).await
+    } else {
+        None
+    };
     info!("requesting Wayland keyboard and pointer access through RemoteDesktop");
     let selected = match portal
         .start(&session, None, Default::default())
@@ -100,7 +107,15 @@ pub async fn run(
         .await
         .context("waiting for an EIS keyboard and absolute pointer with monitor regions")??;
     info!(count = devices.monitors.len(), "Wayland input ready");
-    config.clipboard.enabled = false;
+    let clipboard = requested.and_then(|clip| {
+        if selected.is_clipboard_enabled() {
+            Some(clipboard::start(clip, session.clone(), config.clipboard.max_bytes))
+        } else {
+            warn!("Wayland clipboard access not granted. For an input-only grant, see docs/linux-client.md");
+            None
+        }
+    });
+    config.clipboard.enabled = clipboard.is_some();
     config.transfer.enabled = false;
     let failed = devices.failed.clone();
     let connection = devices.connection.clone();
@@ -112,7 +127,7 @@ pub async fn run(
         }
         _ = failed.notified() => Err(anyhow::anyhow!("writing to the EIS socket failed")),
         result = monitor(&mut events) => result,
-        result = client::reconnect(identity, peer, address, config, client::Backend::Wayland(devices)) => result,
+        result = client::reconnect(identity, peer, address, config, client::Backend::Wayland(devices), clipboard) => result,
     };
     smkvm_config::status::Status::remove(&paths::status_file());
     connection.connection().disconnect();
