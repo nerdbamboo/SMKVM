@@ -43,7 +43,7 @@ Barrier と Synergy の代わりとして書いた。どちらも保守が止ま
   カーソルを持っているかを示す。設定は変わればそのつど読み直されるので、
   画面を並べ替えた手応えはすぐに返ってくる。
 
-Windows、GNOME Wayland、X11 でキーボードとマウスを共有できる。この版の Linux クライアントは X11 経由で入力を受け取る。Linux サーバーでは F12 で入力が手元に戻り、サーバーが終了する。初回の実機テストでは、最初の切り替えに設けた既定の 15 秒制限を有効にしておく。常用する Linux サーバーでは、`smkvm.toml` の `[behavior]` に `first_crossing_limit = false` を設定し、サーバーを再起動するとこの制限を解除できる。[Ubuntu の設定と実機での確認手順](docs/linux-server.md)を参照。
+Windows、GNOME Wayland、X11 でキーボードとマウスを共有できる。Linux クライアントは X11 または [GNOME Wayland の RemoteDesktop ポータル](docs/linux-client.md)を使う。Wayland クライアントが受け取るのは入力のみ。Linux サーバーでは F12 で入力が手元に戻り、サーバーが終了する。初回の実機テストでは、最初の切り替えに設けた既定の 15 秒制限を有効にしておく。常用する Linux サーバーでは、`smkvm.toml` の `[behavior]` に `first_crossing_limit = false` を設定し、サーバーを再起動するとこの制限を解除できる。[Ubuntu の設定と実機での確認手順](docs/linux-server.md)を参照。
 
 ## はじめる
 

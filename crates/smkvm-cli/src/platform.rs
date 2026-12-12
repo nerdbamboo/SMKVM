@@ -18,6 +18,14 @@ use smkvm_clipboard::CatchDrag;
 
 use crate::clipboard::Backends;
 
+#[cfg(target_os = "linux")]
+pub fn wayland_session() -> bool {
+    std::env::var("XDG_SESSION_TYPE").map_or_else(
+        |_| std::env::var_os("WAYLAND_DISPLAY").is_some(),
+        |kind| kind == "wayland",
+    )
+}
+
 /// Open the backend that puts input on this machine's screen.
 pub fn injector() -> Result<Box<dyn InjectAndReport>> {
     #[cfg(windows)]

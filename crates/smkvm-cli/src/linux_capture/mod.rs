@@ -136,11 +136,7 @@ pub enum Backend {
 }
 
 pub async fn open() -> Result<(Vec<Monitor>, Backend)> {
-    let wayland = std::env::var("XDG_SESSION_TYPE").map_or_else(
-        |_| std::env::var_os("WAYLAND_DISPLAY").is_some(),
-        |kind| kind == "wayland",
-    );
-    if wayland {
+    if crate::platform::wayland_session() {
         let (monitors, portal) = portal::Portal::open()
             .await
             .context("opening GNOME InputCapture")?;
