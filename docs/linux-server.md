@@ -12,7 +12,7 @@ The Linux server shares its clipboard through X11 (Xwayland on GNOME).
 This approach needs no access to the kernel input devices, no udev rule, no
 `input` group and no `uinput`. It runs in an unlocked desktop session.
 GNOME needs the InputCapture interface, a working EIS transport and Xwayland
-for clipboard sharing. X11 needs XI2, XFixes and XTEST. Configure monitor
+for clipboard sharing. X11 needs XI 2.1 or later, XFixes and XTEST. Configure monitor
 placements using the server's reported IDs or `primary`. X11 starts a
 crossing with keys and buttons up. On Wayland, keys held before the compositor
 activates capture may be unavailable. File clipboard formats use the existing
