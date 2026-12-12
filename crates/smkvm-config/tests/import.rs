@@ -159,9 +159,27 @@ fn a_minimal_config_file_fills_in_the_rest() {
     "#;
     let cfg = Config::parse(text, std::path::Path::new("<test>")).unwrap();
     assert_eq!(cfg.network.port, DEFAULT_PORT);
+    assert!(cfg.behavior.first_crossing_limit);
     assert!(cfg.behavior.release_keys_on_disconnect);
     assert!(cfg.clipboard.enabled);
     assert!(cfg.network.listen.is_empty());
+}
+
+#[test]
+fn first_crossing_limit_is_opt_out_even_in_an_existing_behavior_section() {
+    let text = r#"
+        [identity]
+        name = "desk"
+        [network]
+        role = "server"
+        [behavior]
+        switch_delay_ms = 100
+    "#;
+    let parse = |text: &str| Config::parse(text, std::path::Path::new("<test>")).unwrap();
+    assert!(parse(text).behavior.first_crossing_limit);
+    let cfg = parse(&format!("{text}first_crossing_limit = false"));
+    assert!(!cfg.behavior.first_crossing_limit);
+    assert_eq!(parse(&cfg.to_toml().unwrap()), cfg);
 }
 
 #[test]

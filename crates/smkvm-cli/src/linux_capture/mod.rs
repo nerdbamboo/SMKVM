@@ -88,19 +88,25 @@ impl Watchdog {
     }
 }
 
-#[derive(Default)]
 struct Lease {
+    limit_next_crossing: bool,
     first_until: Option<Instant>,
-    crossed: bool,
 }
 
 impl Lease {
+    fn new(first_crossing_limit: bool) -> Self {
+        Self {
+            limit_next_crossing: first_crossing_limit,
+            first_until: None,
+        }
+    }
+
     fn deadline(&mut self, state: &Decision, now: Instant) -> Result<Instant> {
         let mut deadline = now + STALL;
         if state.remote {
-            if !self.crossed {
+            if self.limit_next_crossing {
                 self.first_until = Some(now + FIRST_CROSSING);
-                self.crossed = true;
+                self.limit_next_crossing = false;
             }
             if let Some(first) = self.first_until {
                 ensure!(
@@ -146,11 +152,15 @@ pub async fn open() -> Result<(Vec<Monitor>, Backend)> {
 }
 
 impl Backend {
-    pub async fn run(self, link: Link) -> Result<()> {
+    pub async fn run(self, link: Link, first_crossing_limit: bool) -> Result<()> {
+        if !first_crossing_limit {
+            tracing::info!("the 15-second first crossing limit is disabled");
+        }
+        let lease = Lease::new(first_crossing_limit);
         let watchdog = Watchdog::new()?;
         match self {
-            Self::Portal(portal) => portal.run(link, &watchdog).await,
-            Self::X11(capture) => capture.run(link, &watchdog).await,
+            Self::Portal(portal) => portal.run(link, &watchdog, lease).await,
+            Self::X11(capture) => capture.run(link, &watchdog, lease).await,
         }
     }
 }
@@ -236,7 +246,7 @@ pub fn dry_run() -> Result<()> {
             "synthetic event not forwarded"
         );
     }
-    let mut lease = Lease::default();
+    let mut lease = Lease::new(true);
     let state = Decision {
         remote: true,
         heartbeat_deadline: Some(now + Duration::from_secs(1)),
@@ -274,9 +284,9 @@ mod tests {
     }
 
     #[test]
-    fn heartbeat_cannot_extend_the_first_capture() {
+    fn heartbeat_cannot_extend_the_first_capture_by_default() {
         let now = Instant::now();
-        let mut lease = Lease::default();
+        let mut lease = Lease::new(smkvm_config::Behavior::default().first_crossing_limit);
         let state = Decision {
             remote: true,
             heartbeat_deadline: Some(now + FIRST_CROSSING * 3),
@@ -288,5 +298,22 @@ mod tests {
             .deadline(&Decision::default(), now + FIRST_CROSSING)
             .unwrap();
         assert!(lease.deadline(&state, now + FIRST_CROSSING * 2).is_ok());
+    }
+
+    #[test]
+    fn opting_out_keeps_the_stall_and_heartbeat_deadlines() {
+        let now = Instant::now();
+        let mut lease = Lease::new(false);
+        let later = now + FIRST_CROSSING + Duration::from_secs(1);
+        let heartbeat = later + STALL + Duration::from_secs(1);
+        let state = Decision {
+            remote: true,
+            heartbeat_deadline: Some(heartbeat),
+            ..Default::default()
+        };
+        lease.deadline(&state, now).unwrap();
+        assert_eq!(lease.deadline(&state, later).unwrap(), later + STALL);
+        assert_eq!(lease.deadline(&state, later + STALL).unwrap(), heartbeat);
+        assert!(lease.deadline(&state, heartbeat).is_err());
     }
 }

@@ -176,8 +176,8 @@ impl Portal {
         ))
     }
 
-    pub(super) async fn run(mut self, link: Link, watchdog: &Watchdog) -> Result<()> {
-        let result = self.capture(link, watchdog).await;
+    pub(super) async fn run(mut self, link: Link, watchdog: &Watchdog, lease: Lease) -> Result<()> {
+        let result = self.capture(link, watchdog, lease).await;
         // Explicit close also works if another component has a session-bus connection.
         watchdog.set(Some(Instant::now() + STALL))?;
         self.session.close().await?;
@@ -185,7 +185,7 @@ impl Portal {
         result
     }
 
-    async fn capture(&mut self, link: Link, watchdog: &Watchdog) -> Result<()> {
+    async fn capture(&mut self, link: Link, watchdog: &Watchdog, mut lease: Lease) -> Result<()> {
         let mut activated = std::pin::pin!(self.portal.receive_activated().await?);
         let mut deactivated = std::pin::pin!(self.portal.receive_deactivated().await?);
         let mut disabled = std::pin::pin!(self.portal.receive_disabled().await?);
@@ -202,7 +202,6 @@ impl Portal {
         let mut last_activation = None;
         let mut waiting_for = None;
 
-        let mut lease = Lease::default();
         let mut pending_until = None;
         let mut motion = Remainder::default();
         let mut wheel = WheelFrame::default();
