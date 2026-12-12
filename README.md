@@ -43,7 +43,7 @@ past which sharing silently stopped.
   and which one has the cursor. The configuration is picked up when it changes,
   so arranging screens is felt at once.
 
-Windows, GNOME Wayland and X11 can share their keyboard and mouse. Linux clients use X11 or the [RemoteDesktop portal on GNOME Wayland](docs/linux-client.md). Wayland clients receive input only. On a Linux server, F12 returns input locally and stops the server. Keep the default 15-second limit on the first crossing for initial desk tests. For a permanent Linux server, set `first_crossing_limit = false` under `[behavior]` in `smkvm.toml` and restart the server. See the [Ubuntu setup and at-desk checks](docs/linux-server.md).
+Windows, GNOME Wayland and X11 can share their keyboard and mouse. Linux clients use X11 or the [RemoteDesktop portal on GNOME Wayland](docs/linux-client.md). Wayland clients can also share text, HTML and PNG through the Clipboard portal. On a Linux server, F12 returns input locally and stops the server. Keep the default 15-second limit on the first crossing for initial desk tests. For a permanent Linux server, set `first_crossing_limit = false` under `[behavior]` in `smkvm.toml` and restart the server. See the [Ubuntu setup and at-desk checks](docs/linux-server.md).
 
 ## Getting started
 
