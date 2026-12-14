@@ -12,10 +12,23 @@
 
 #![cfg(windows)]
 
+use std::sync::{Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 use smkvm_input::platform::windows::{cursor_position, WindowsInput};
 use smkvm_input::Inject as _;
+
+/// There is one pointer on the desktop, and the test harness runs these on
+/// threads at once. Each takes the desk for the whole of its run, or one
+/// test's moves land in the middle of another's: a pointer put back to
+/// (400, 300) was read at (500, 400), where a neighbour had just put it.
+static DESK: Mutex<()> = Mutex::new(());
+
+fn take_the_desk() -> MutexGuard<'static, ()> {
+    // A test that failed while holding it says so itself; the next one
+    // still gets the desk.
+    DESK.lock().unwrap_or_else(|e| e.into_inner())
+}
 
 /// Wait for the system to apply an injected move.
 ///
@@ -44,6 +57,7 @@ fn has_a_desktop(input: &mut WindowsInput) -> bool {
 
 #[test]
 fn a_parked_pointer_comes_back_to_where_it_was() {
+    let _desk = take_the_desk();
     let mut input = WindowsInput::new();
     if !has_a_desktop(&mut input) {
         eprintln!("no desktop to move a pointer on; skipping");
@@ -72,6 +86,7 @@ fn a_parked_pointer_comes_back_to_where_it_was() {
 
 #[test]
 fn arriving_after_a_park_keeps_the_position_it_arrived_at() {
+    let _desk = take_the_desk();
     // The order the client uses: place the pointer where the cursor came in,
     // then ask for it back. The asking must not undo the placing.
     let mut input = WindowsInput::new();
@@ -137,6 +152,7 @@ fn move_like_a_stranger(x: i32, y: i32) {
 
 #[test]
 fn parking_the_pointer_is_not_read_back_as_the_person_moving_it() {
+    let _desk = take_the_desk();
     // Everything this program injects is stamped so the capture hook can tell
     // it apart from the real mouse, and the server's authoritative cursor is
     // kept from what that hook reports. So whatever parking does, the hook
