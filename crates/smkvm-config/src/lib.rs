@@ -95,6 +95,10 @@ pub struct Behavior {
     /// What happens at an edge with nothing directly beyond it.
     #[serde(default)]
     pub edge_overflow: EdgeOverflow,
+    /// On a Linux server, limit the first continuous remote capture after
+    /// startup to 15 seconds while testing the desk setup.
+    #[serde(default = "yes")]
+    pub first_crossing_limit: bool,
     /// Release every key and button on the far machine when a link drops.
     /// Without this a modifier held at the wrong moment stays down.
     #[serde(default = "yes")]
@@ -222,6 +226,7 @@ impl Default for Behavior {
             switch_delay_ms: 0,
             switch_double_tap_ms: 0,
             edge_overflow: EdgeOverflow::default(),
+            first_crossing_limit: true,
             release_keys_on_disconnect: true,
         }
     }

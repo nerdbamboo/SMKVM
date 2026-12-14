@@ -44,15 +44,11 @@ Barrier と Synergy の代わりとして書いた。どちらも保守が止ま
   カーソルを持っているかを示す。設定は変わればそのつど読み直されるので、
   画面を並べ替えた手応えはすぐに返ってくる。
 
-今のところ Windows と Linux。キーボードとマウスを持つ機械は当面
-Windows である必要があり、Linux の機械は受け取る側になる。Linux の機械は X11
-セッションでも GNOME の Wayland セッション (GNOME 46 以降) でもよい。Wayland
-では smkvm がキーボードとポインタを動かしてよいかをデスクトップが一度だけ尋ね、
-その答えを覚えておく。そこでもクリップボードは Xwayland を通る。
+Windows、GNOME Wayland、X11 でキーボードとマウスを共有できる。Linux クライアントは X11 または [GNOME Wayland の RemoteDesktop ポータル](docs/linux-client.md)を使う。Wayland クライアントは Clipboard ポータルでテキスト、HTML、PNG も共有できる。Linux サーバーでは F12 で入力が手元に戻り、サーバーが終了する。初回の実機テストでは、最初の切り替えに設けた既定の 15 秒制限を有効にしておく。常用する Linux サーバーでは、`smkvm.toml` の `[behavior]` に `first_crossing_limit = false` を設定し、サーバーを再起動するとこの制限を解除できる。[Ubuntu の設定と実機での確認手順](docs/linux-server.md)を参照。
 
 ## はじめる
 
-一度ビルドする (Rust 1.82 以降):
+最新の安定版 Rust でビルドする:
 
 ```
 cargo build --release -p smkvm-cli -p smkvm-gui

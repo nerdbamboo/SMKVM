@@ -74,6 +74,34 @@ impl Backoff {
 
 /// Connect, stay connected, and reconnect when the link goes.
 pub async fn run(identity: Identity, peer: Peer, address: String, config: Config) -> Result<()> {
+    #[cfg(target_os = "linux")]
+    if platform::wayland_session() {
+        return crate::wayland_client::run(identity, peer, address, config).await;
+    }
+    let clipboard = match platform::clipboard() {
+        Ok(backends) => Some(backends),
+        Err(e) => {
+            warn!("the clipboard on this machine cannot be shared: {e:#}");
+            None
+        }
+    };
+    reconnect(identity, peer, address, config, Backend::Native, clipboard).await
+}
+
+pub(super) enum Backend {
+    Native,
+    #[cfg(target_os = "linux")]
+    Wayland(crate::wayland_client::Devices),
+}
+
+pub(super) async fn reconnect(
+    identity: Identity,
+    peer: Peer,
+    address: String,
+    config: Config,
+    backend: Backend,
+    clipboard: Option<crate::clipboard::Backends>,
+) -> Result<()> {
     let mut backoff = Backoff::new();
 
     // The clipboard outlives any one session: what was copied here is still
@@ -83,22 +111,15 @@ pub async fn run(identity: Identity, peer: Peer, address: String, config: Config
         Role::Client,
         &config.clipboard,
         &config.transfer,
-        match platform::clipboard() {
-            Ok(backends) => Some(backends),
-            Err(e) => {
-                warn!("the clipboard on this machine cannot be shared: {e:#}");
-                None
-            }
-        },
+        clipboard,
     );
     let status_path = paths::status_file();
-    let heartbeat = Duration::from_millis(u64::from(config.network.heartbeat_ms.max(500)));
 
     loop {
         write_status(&status_path, &config, &peer, MachineState::Away, false);
         let began = Instant::now();
         let outcome = tokio::select! {
-            outcome = session(&identity, &peer, &address, &config, &mut sharing, &status_path, heartbeat) => outcome,
+            outcome = session(&identity, &peer, &address, &config, &mut sharing, &status_path, &backend) => outcome,
             _ = crate::stopping() => {
                 info!("stopping");
                 Status::remove(&status_path);
@@ -129,9 +150,14 @@ async fn session(
     config: &Config,
     sharing: &mut Sharing,
     status_path: &Path,
-    heartbeat: Duration,
+    backend: &Backend,
 ) -> Result<()> {
-    let mut injector = platform::injector()?;
+    let heartbeat = Duration::from_millis(u64::from(config.network.heartbeat_ms.max(500)));
+    let mut injector = match backend {
+        Backend::Native => platform::injector()?,
+        #[cfg(target_os = "linux")]
+        Backend::Wayland(devices) => devices.injector(),
+    };
     let monitors = injector
         .monitors()
         .context("reading this machine's displays")?;
@@ -155,12 +181,16 @@ async fn session(
     // told from there (`look_at_displays`, below).
     let ClientAction::Send(report) = client.report_monitors(monitors);
     writer.send(&report).await.context("reporting displays")?;
-    let mut catcher = match platform::drop_catcher() {
-        Ok(catcher) => Some(catcher),
-        Err(e) => {
-            warn!("files cannot be dragged off this machine: {e:#}");
-            None
+    let mut catcher = if matches!(backend, Backend::Native) {
+        match platform::drop_catcher() {
+            Ok(catcher) => Some(catcher),
+            Err(e) => {
+                warn!("files cannot be dragged off this machine: {e:#}");
+                None
+            }
         }
+    } else {
+        None
     };
 
     let (incoming_tx, mut incoming) = mpsc::channel::<ServerControl>(256);

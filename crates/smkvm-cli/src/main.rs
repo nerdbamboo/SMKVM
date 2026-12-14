@@ -3,12 +3,16 @@
 mod client;
 mod clipboard;
 mod hello;
+#[cfg(target_os = "linux")]
+mod linux_capture;
 mod pasted;
 mod platform;
 mod secure;
 mod server;
 mod service;
 mod transfer;
+#[cfg(target_os = "linux")]
+mod wayland_client;
 
 // Where things live is the daemon's agreement with anything else that reads
 // the same files, so it belongs with the configuration rather than in here.
@@ -117,6 +121,9 @@ enum Command {
     Devices,
     /// Forget a machine.
     Forget { name_or_id: String },
+    /// Exercise Linux server switching using synthetic input, without opening a display or a link.
+    #[cfg(target_os = "linux")]
+    CaptureDryRun,
     /// Print this machine's displays, and stop.
     Monitors,
     /// How the service control manager starts this on Windows. Not a
@@ -211,6 +218,10 @@ fn main() -> Result<()> {
     #[cfg(windows)]
     smkvm_input::platform::windows::declare_dpi_aware();
     let cli = Cli::parse();
+    #[cfg(target_os = "linux")]
+    if matches!(cli.command, Command::CaptureDryRun) {
+        return linux_capture::dry_run();
+    }
     // Before the log is opened, because the log is a path like any other
     // and `start_logging` resolves it. Done inside `serve()` -- several
     // frames later -- it left the service writing its log into the
@@ -262,6 +273,8 @@ fn main() -> Result<()> {
             name,
             force,
         } => init(cli.config, role, server, listen, name, force),
+        #[cfg(target_os = "linux")]
+        Command::CaptureDryRun => unreachable!(),
         Command::Monitors => monitors(),
         Command::Status => status(cli.config),
         Command::Service { action } => match action {

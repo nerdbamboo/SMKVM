@@ -1,0 +1,16 @@
+[Unit]
+Description=SMKVM desktop client
+PartOf=graphical-session.target
+After=graphical-session-pre.target
+StartLimitIntervalSec=90
+StartLimitBurst=5
+
+[Service]
+ExecStart=%h/.local/bin/smkvm connect
+Restart=on-failure
+RestartSec=8
+KillSignal=SIGINT
+UMask=0077
+
+[Install]
+WantedBy=graphical-session.target

@@ -45,15 +45,11 @@ past which sharing silently stopped.
   and which one has the cursor. The configuration is picked up when it changes,
   so arranging screens is felt at once.
 
-Windows and Linux today. The machine that owns the keyboard and mouse
-has to be Windows for now; Linux machines receive. A Linux machine may be in
-an X11 session or a GNOME Wayland one (GNOME 46 or later). Under Wayland the
-desktop asks once whether smkvm may drive the keyboard and pointer, and
-remembers the answer; the clipboard there still goes through Xwayland.
+Windows, GNOME Wayland and X11 can share their keyboard and mouse. Linux clients use X11 or the [RemoteDesktop portal on GNOME Wayland](docs/linux-client.md). Wayland clients can also share text, HTML and PNG through the Clipboard portal. On a Linux server, F12 returns input locally and stops the server. Keep the default 15-second limit on the first crossing for initial desk tests. For a permanent Linux server, set `first_crossing_limit = false` under `[behavior]` in `smkvm.toml` and restart the server. See the [Ubuntu setup and at-desk checks](docs/linux-server.md).
 
 ## Getting started
 
-Build once (Rust 1.82 or later):
+Build with current stable Rust:
 
 ```
 cargo build --release -p smkvm-cli -p smkvm-gui

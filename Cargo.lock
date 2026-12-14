@@ -2612,8 +2612,10 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "4b967ec6489a42067a20724f11987bb96178ea796873cbe1afd25fb93ee6f85f"
 dependencies = [
  "enumflags2",
+ "futures-util",
  "log",
  "rustix 1.1.5",
+ "tokio",
 ]
 
 [[package]]
@@ -2940,8 +2942,12 @@ name = "smkvm-cli"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "ashpd",
  "clap",
+ "futures-util",
  "postcard",
+ "reis",
+ "rustix 1.1.5",
  "serde",
  "smkvm-clipboard",
  "smkvm-config",
@@ -2950,11 +2956,13 @@ dependencies = [
  "smkvm-layout",
  "smkvm-net",
  "smkvm-proto",
+ "tempfile",
  "thiserror 2.0.20",
  "tokio",
  "tracing",
  "tracing-subscriber",
  "windows",
+ "x11rb",
 ]
 
 [[package]]

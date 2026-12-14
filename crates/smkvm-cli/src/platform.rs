@@ -4,10 +4,12 @@
 //! having a way to capture input, which not every platform has yet. Saying so
 //! plainly beats starting and then doing nothing.
 
-#[cfg_attr(windows, allow(unused_imports))]
+#[cfg_attr(any(windows, target_os = "linux"), allow(unused_imports))]
 use anyhow::{bail, Context, Result};
+#[cfg(not(target_os = "linux"))]
 use smkvm_core::Event;
 use smkvm_input::{Inject, Monitors};
+#[cfg(not(target_os = "linux"))]
 use tokio::sync::mpsc::Sender;
 
 use std::path::PathBuf;
@@ -15,6 +17,14 @@ use std::path::PathBuf;
 use smkvm_clipboard::CatchDrag;
 
 use crate::clipboard::Backends;
+
+#[cfg(target_os = "linux")]
+pub fn wayland_session() -> bool {
+    std::env::var("XDG_SESSION_TYPE").map_or_else(
+        |_| std::env::var_os("WAYLAND_DISPLAY").is_some(),
+        |kind| kind == "wayland",
+    )
+}
 
 /// Open the backend that puts input on this machine's screen.
 pub fn injector() -> Result<Box<dyn InjectAndReport>> {
@@ -403,7 +413,7 @@ impl CaptureHandle {
     }
 }
 
-#[cfg(not(windows))]
+#[cfg(not(any(windows, target_os = "linux")))]
 pub fn start_capture(_events: Sender<Event>) -> Result<CaptureHandle> {
     bail!(
         "this build cannot capture the keyboard and mouse on this platform, so it \
@@ -412,10 +422,10 @@ pub fn start_capture(_events: Sender<Event>) -> Result<CaptureHandle> {
     )
 }
 
-#[cfg(not(windows))]
+#[cfg(not(any(windows, target_os = "linux")))]
 pub struct CaptureHandle;
 
-#[cfg(not(windows))]
+#[cfg(not(any(windows, target_os = "linux")))]
 impl CaptureHandle {
     pub fn set_swallow(&self, _swallow: bool) {}
 }
